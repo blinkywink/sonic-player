@@ -250,6 +250,9 @@ mod tests {
     fn plays_every_sample_in_order() {
         let signal: Vec<f32> = (1..=10_000).map(|i| i as f32 / 10_000.0).collect();
         let mut buffer = Prebuffer::new(SamplesBuffer::new(2, 48_000, signal.clone()));
+        // Reading far faster than real time could catch the decoder behind (and
+        // fade back in); give it a head start, as the audio device's pace would.
+        thread::sleep(Duration::from_millis(200));
         assert_eq!(buffer.channels(), 2);
         assert_eq!(buffer.sample_rate(), 48_000);
         assert_eq!(drain(&mut buffer), signal);
@@ -272,6 +275,7 @@ mod tests {
         let signal: Vec<f32> = (0..1_000).map(|i| i as f32).collect();
         let mut buffer = Prebuffer::new(SamplesBuffer::new(1, 1_000, signal));
         buffer.try_seek(Duration::from_millis(500)).unwrap();
+        thread::sleep(Duration::from_millis(200));
         let rest: Vec<f32> = drain(&mut buffer).into_iter().filter(|s| *s != 0.0).collect();
         // Fades in from the new position, then plays straight through to the end.
         assert!(rest.first().is_some_and(|first| *first >= 500.0 * RAMP));

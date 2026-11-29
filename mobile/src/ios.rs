@@ -165,6 +165,10 @@ pub fn watch_audio_session() {
         });
         let name = NSString::from_str("AVAudioSessionRouteChangeNotification");
         let _: *mut AnyObject = msg_send![center, addObserverForName: &*name, object: null_mut::<AnyObject>(), queue: null_mut::<AnyObject>(), usingBlock: &*route];
+        // The audio system restarted (rare, but it leaves the old output dead).
+        let reset = RcBlock::new(|_note: *mut AnyObject| push(Remote::MediaReset));
+        let name = NSString::from_str("AVAudioSessionMediaServicesWereResetNotification");
+        let _: *mut AnyObject = msg_send![center, addObserverForName: &*name, object: null_mut::<AnyObject>(), queue: null_mut::<AnyObject>(), usingBlock: &*reset];
     }
 }
 
@@ -208,6 +212,20 @@ pub fn is_active() -> bool {
         }
         let state: isize = msg_send![app, applicationState];
         state == 0 // UIApplicationStateActive
+    }
+}
+
+/// Whether the app is in the background (not just covered by Control Center or
+/// a notification, which leave it "inactive").
+pub fn in_background() -> bool {
+    let Some(app_class) = class(c"UIApplication") else { return false };
+    unsafe {
+        let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let state: isize = msg_send![app, applicationState];
+        state == 2 // UIApplicationStateBackground
     }
 }
 

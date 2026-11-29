@@ -31,6 +31,33 @@ pub fn init(dir: PathBuf, limit: u64) {
     }
 }
 
+/// Tells the cache which Plex server is connected. Plex numbers songs per server,
+/// so song 12345 on another server is a different song: when the server changes,
+/// the cached songs are removed. Returns true if it changed (so other per-song
+/// caches can be cleared too). The server is remembered on disk, so cached songs
+/// still play offline, before Plex connects.
+pub fn set_server(server_id: &str) -> bool {
+    let Some(cache) = CACHE.get() else { return false };
+    let file = cache.dir.join("server.txt");
+    let previous = fs::read_to_string(&file).unwrap_or_default();
+    if previous.trim() == server_id {
+        return false;
+    }
+    let _ = fs::write(&file, server_id);
+    if previous.trim().is_empty() {
+        // First run with this check: nothing to compare against, keep the songs.
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(&cache.dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "audio") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    true
+}
+
 /// Where a song is (or would be) cached.
 pub fn path(key: &str) -> Option<PathBuf> {
     let name: String = key.chars().filter(char::is_ascii_alphanumeric).collect();

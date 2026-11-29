@@ -10,19 +10,26 @@ Standard library only. Endpoints (all JSON, all need an X-Plex-Token header):
   POST /jam/state   {client, state}    -> replace the shared playback state
   POST /jam/member  {client, name, avatar}  -> join or refresh (send every ~20 s)
   POST /jam/leave   {client}           -> leave
+
+Every reply carries "epoch", which changes when the relay restarts, so apps know
+its version numbers started over.
 """
 
 import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("JAM_PORT", "8790"))
 MEMBER_TIMEOUT = 60  # seconds without a check-in before someone counts as gone
 MAX_BODY = 4 * 1024 * 1024
+MAX_AVATAR = 64 * 1024  # base64 characters; apps send ~10 KB
+EPOCH = uuid.uuid4().hex
 
 lock = threading.Condition()
 rooms = {}  # account id -> {"version", "state", "members"}
@@ -34,7 +41,11 @@ def now_ms():
 
 
 def account_for(token):
-    """The Plex account a token belongs to (checked with plex.tv, cached 10 min)."""
+    """The Plex account a token belongs to (checked with plex.tv, cached 10 min).
+
+    If plex.tv can't be reached, a token seen before keeps working, so a plex.tv
+    outage doesn't throw everyone out of the jam.
+    """
     if not token:
         return None
     if os.environ.get("JAM_TEST") == "1":  # local tests only: the token is the account
@@ -54,8 +65,13 @@ def account_for(token):
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
             account = str(json.load(response).get("id") or "")
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            tokens.pop(token, None)
+            return None
+        return cached[0] if cached else None
     except Exception:
-        return None
+        return cached[0] if cached else None
     if not account:
         return None
     if len(tokens) > 1000:
@@ -85,6 +101,7 @@ def prune(room):
 
 def snapshot(room):
     return {
+        "epoch": EPOCH,
         "version": room["version"],
         "server_now": now_ms(),
         "state": room["state"],
@@ -93,6 +110,10 @@ def snapshot(room):
             for client, m in sorted(room["members"].items(), key=lambda item: item[1]["joined"])
         ],
     }
+
+
+class TooBig(Exception):
+    pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -119,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
-            raise ValueError("too big")
+            raise TooBig()
         return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
@@ -132,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
         if account is None:
             return
         query = parse_qs(url.query)
-        since = int((query.get("since") or ["0"])[0] or 0)
+        try:
+            since = int((query.get("since") or ["0"])[0] or 0)
+        except ValueError:
+            return self.reply(400, {"error": "bad since"})
         client = (query.get("client") or [""])[0]
         deadline = time.time() + 25
         with lock:
@@ -155,7 +179,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self.body()
+        except TooBig:
+            # The body wasn't read: close the connection rather than parse it as
+            # the next request.
+            self.close_connection = True
+            return self.reply(413, {"error": "The queue is too big to share."})
         except Exception:
+            self.close_connection = True
+            return self.reply(400, {"error": "bad request"})
+        if not isinstance(body, dict):
             return self.reply(400, {"error": "bad request"})
         client = str(body.get("client") or "")[:64]
         if not client:
@@ -164,7 +196,9 @@ class Handler(BaseHTTPRequestHandler):
             room = room_for(account)
             if url.path == "/jam/member":
                 member = room["members"].get(client)
-                avatar = str(body.get("avatar") or "")[:200_000]
+                avatar = str(body.get("avatar") or "")
+                if len(avatar) > MAX_AVATAR:
+                    avatar = ""
                 name = str(body.get("name") or "Listener")[:40]
                 if member is None:
                     room["members"][client] = {"name": name, "avatar": avatar, "seen": time.time(), "joined": time.time()}

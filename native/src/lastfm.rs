@@ -199,10 +199,10 @@ impl Session {
     pub fn scrobble_batch(&self, scrobbles: &[(Entry, u64)]) -> Result<()> {
         let mut owned: Vec<(String, String)> = vec![("sk".into(), self.session_key.clone())];
         for (index, (track, started_at)) in scrobbles.iter().take(50).enumerate() {
-            if track.grandparent_title.trim().is_empty() {
+            if track.artist().trim().is_empty() {
                 continue;
             }
-            owned.push((format!("artist[{index}]"), track.grandparent_title.clone()));
+            owned.push((format!("artist[{index}]"), track.artist().to_owned()));
             owned.push((format!("track[{index}]"), track.title.clone()));
             owned.push((format!("album[{index}]"), track.parent_title.clone()));
             owned.push((format!("duration[{index}]"), (track.duration / 1000).to_string()));
@@ -217,14 +217,14 @@ impl Session {
     }
 
     fn send_track(&self, track: &Entry, started_at: Option<u64>) -> Result<()> {
-        if track.grandparent_title.trim().is_empty() {
+        if track.artist().trim().is_empty() {
             bail!("This track is missing an artist")
         }
         let duration = (track.duration / 1000).to_string();
         let timestamp = started_at.map(|x| x.to_string());
         let mut params = vec![
             ("sk", self.session_key.as_str()),
-            ("artist", track.grandparent_title.as_str()),
+            ("artist", track.artist()),
             ("track", track.title.as_str()),
             ("album", track.parent_title.as_str()),
             ("duration", duration.as_str()),

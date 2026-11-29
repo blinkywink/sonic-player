@@ -122,6 +122,10 @@ pub fn start() {
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(5));
         loop {
+            // Already installed (from the Settings button): nothing more to do.
+            if ready().is_some() {
+                return;
+            }
             // Skip a round while the Settings button is already checking.
             if !CHECKING.swap(true, Ordering::AcqRel) {
                 let result = check_and_install(&exe);
@@ -141,6 +145,10 @@ pub fn start() {
 
 /// Returns true once a newer version has been put in place.
 fn check_and_install(exe: &Path) -> Result<bool> {
+    // The new version is already in place (the running copy was moved aside).
+    if ready().is_some() {
+        return Ok(true);
+    }
     let current = parse_version(env!("CARGO_PKG_VERSION")).context("Bad app version")?;
     let http = reqwest::blocking::Client::builder()
         .user_agent(concat!("SonicPlayer/", env!("CARGO_PKG_VERSION")))

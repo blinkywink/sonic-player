@@ -179,7 +179,7 @@ impl Record {
 }
 
 fn lrclib(track: &Entry) -> Option<Vec<Line>> {
-    if track.title.trim().is_empty() || track.grandparent_title.trim().is_empty() {
+    if track.title.trim().is_empty() || track.artist().trim().is_empty() {
         return None;
     }
     let client = reqwest::blocking::Client::builder()
@@ -191,7 +191,7 @@ fn lrclib(track: &Entry) -> Option<Vec<Line>> {
     let exact = client
         .get("https://lrclib.net/api/get")
         .query(&[
-            ("artist_name", track.grandparent_title.as_str()),
+            ("artist_name", track.artist()),
             ("track_name", track.title.as_str()),
             ("album_name", track.parent_title.as_str()),
             ("duration", seconds.as_str()),
@@ -208,7 +208,7 @@ fn lrclib(track: &Entry) -> Option<Vec<Line>> {
     let results = client
         .get("https://lrclib.net/api/search")
         .query(&[
-            ("artist_name", track.grandparent_title.as_str()),
+            ("artist_name", track.artist()),
             ("track_name", track.title.as_str()),
         ])
         .send()

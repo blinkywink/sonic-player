@@ -53,6 +53,10 @@ pub struct Entry {
     pub parent_rating_key: String,
     #[serde(default)]
     pub grandparent_title: String,
+    /// The song's own artist, when it differs from the album artist (songs on a
+    /// compilation, featured artists).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original_title: String,
     #[serde(default)]
     pub thumb: String,
     #[serde(default)]
@@ -70,6 +74,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Who performs the song: its own artist if it has one (a song on a "Various
+    /// Artists" compilation), otherwise the album's.
+    pub fn artist(&self) -> &str {
+        if self.original_title.is_empty() {
+            &self.grandparent_title
+        } else {
+            &self.original_title
+        }
+    }
+
     pub fn local(local_path: std::path::PathBuf) -> Option<Self> {
         Some(Self {
             rating_key: format!("local:{}", local_path.display()),
@@ -181,6 +195,14 @@ pub fn restore_loudness(path: &std::path::Path) {
     };
     if let Ok(mut cache) = LOUDNESS.lock() {
         cache.extend(saved);
+    }
+}
+
+/// Forgets all known loudness (another server's songs have other numbers).
+#[allow(dead_code)] // Used by the desktop app; the phone shares this file.
+pub fn forget_loudness() {
+    if let Ok(mut cache) = LOUDNESS.lock() {
+        cache.clear();
     }
 }
 
@@ -361,6 +383,8 @@ fn http_client() -> Result<Client> {
         .build()?)
 }
 
+const NO_SERVER: &str = "No Plex server was found on this account";
+
 impl Plex {
     pub fn restore() -> Result<Option<Self>> {
         let Some(account) = crate::credentials::read::<Account>(KEYRING_ACCOUNT)? else {
@@ -380,6 +404,20 @@ impl Plex {
             )
         {
             return Ok(Some(Self::from_found(http, account, found, None)?));
+        }
+        // Look for the same server at another address, not just any server on the
+        // account (a friend's shared one would show their library instead). Only
+        // if it's gone from the account entirely, take another one.
+        if let Some(saved) = &account.server {
+            match Self::find_server(&http, &account, Some(&saved.server_id)) {
+                Ok(found) => {
+                    let plex = Self::from_found(http, account, found, None)?;
+                    plex.remember();
+                    return Ok(Some(plex));
+                }
+                Err(error) if !error.to_string().starts_with(NO_SERVER) => return Err(error),
+                Err(_) => {}
+            }
         }
         Ok(Some(Self::discover(http, account, None)?))
     }
@@ -614,7 +652,7 @@ impl Plex {
         }
         candidates.sort_by_key(|(rank, ..)| *rank);
         if candidates.is_empty() {
-            bail!("No Plex server was found on this account");
+            bail!("{NO_SERVER}");
         }
 
         let labels: Vec<String> = candidates

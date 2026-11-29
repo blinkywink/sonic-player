@@ -39,7 +39,7 @@ impl Media {
                     .map(|path| format!("file://{}", path.display()));
                 let metadata = MediaMetadata {
                     title: Some(&track.title),
-                    artist: Some(&track.grandparent_title),
+                    artist: Some(track.artist()),
                     album: Some(&track.parent_title),
                     duration: Some(Duration::from_millis(track.duration)),
                     cover_url: url.as_deref(),

@@ -130,6 +130,23 @@ struct State {
     jam_sig: (Vec<String>, usize, bool),
     jam_seen: (f32, Instant, bool),
     jam_quiet_until: Instant,
+    /// The jam's song that couldn't be played here (its key). Your failure isn't
+    /// shared as a pause or skip for everyone.
+    jam_failed: Option<String>,
+    /// You seeked or restarted the song: share it even right after a jam update.
+    jam_dirty: bool,
+    /// Join was pressed before the first look at the jam; decided when it comes.
+    jam_join_pending: bool,
+    /// When playback was last nudged back in line with the jam.
+    jam_drift_checked: Instant,
+    /// When this app last shared a change with the jam.
+    jam_pushed_at: Instant,
+    /// When a jam position in `resume` was worked out, so a slow load catches up.
+    resume_clock: Option<Instant>,
+    /// Songs skipped in a row because Plex no longer has them.
+    missing_skips: usize,
+    /// The last song finished with nothing after it.
+    queue_ended: bool,
     /// The next library load re-fetches every track's loudness (after Refresh).
     reload_all_loudness: bool,
     /// Stall watchdog: when playback last moved, and where it was.
@@ -192,6 +209,10 @@ struct State {
     tracks: Vec<Entry>,
     queue: Vec<Entry>,
     current: usize,
+    /// The queue was changed by hand (songs added, moved or removed, or it came
+    /// from a jam). Until then it's just the album or playlist that was played,
+    /// and playing a song from somewhere else replaces it instead of keeping it.
+    queue_edited: bool,
     original_order: Vec<String>,
     history: Vec<Entry>,
     history_cursor: Option<usize>,
@@ -356,6 +377,12 @@ impl State {
             "Other network".into()
         });
         ui.set_streaming_endpoint(plex.server().to_string().trim_end_matches('/').into());
+        // A different server numbers its songs differently: drop what was kept
+        // per song for the old one, so nothing plays or shows the wrong song.
+        if cache::set_server(&plex.server_id) {
+            plex::forget_loudness();
+            self.lyrics_cache.retain(|key, _| key.starts_with("local"));
+        }
         self.plex = Some(plex);
         ui.set_connected(true);
     }
@@ -717,6 +744,7 @@ impl State {
         self.playback_restored = true;
         self.current = saved.current.min(saved.queue.len() - 1);
         self.queue.clone_from(&saved.queue);
+        self.queue_edited = saved.edited;
         self.original_order.clone_from(&saved.original_order);
         self.publish_queue(ui);
         self.present_queued_track(ui);
@@ -819,6 +847,7 @@ impl State {
         }
         self.queue = vec![track];
         self.current = 0;
+        self.queue_edited = false;
         // publish_queue also cancels a preloaded hand-off to the removed next track.
         self.publish_queue(ui);
         ui.set_status("Up next cleared".into());
@@ -828,7 +857,7 @@ impl State {
         if let Some(track) = self.queue.get(self.current) {
             ui.set_track_key(track.rating_key.as_str().into());
             ui.set_track_title(track.title.as_str().into());
-            ui.set_track_artist(track.grandparent_title.as_str().into());
+            ui.set_track_artist(track.artist().into());
             ui.set_duration(track.duration as f32 / 1000.0);
             ui.set_total(clock(track.duration / 1000).into());
             if let Some(art) = self
@@ -855,11 +884,19 @@ impl State {
                 self.data.playback.clone()
             }
         } else {
+            'snapshot: {
             let server_id = if self.queue.iter().any(|track| track.local_path.is_none()) {
-                let Some(plex) = &self.plex else {
-                    return Ok(());
-                };
-                Some(plex.server_id.clone())
+                // Offline: the server the queue was last saved for. With none
+                // known, keep the last saved queue (but still save settings).
+                match self
+                    .plex
+                    .as_ref()
+                    .map(|plex| plex.server_id.clone())
+                    .or_else(|| self.data.playback.as_ref().and_then(|saved| saved.server_id.clone()))
+                {
+                    Some(id) => Some(id),
+                    None => break 'snapshot self.data.playback.clone(),
+                }
             } else {
                 None
             };
@@ -880,11 +917,20 @@ impl State {
                 server_id,
                 original_order: self.original_order.clone(),
                 position,
+                edited: self.queue_edited,
             })
+            }
         };
         if self.data.playback != playback || previous != self.data.preferences {
             let old = std::mem::replace(&mut self.data.playback, playback);
-            if let Err(error) = library::save(&self.data) {
+            // The regular saves while playing go to disk in the background; the
+            // last one, on exit, waits until it's written.
+            let saved = if exact {
+                library::save(&self.data)
+            } else {
+                library::save_in_background(&self.data)
+            };
+            if let Err(error) = saved {
                 self.data.playback = old;
                 self.data.preferences = previous;
                 return Err(error);
@@ -1027,6 +1073,7 @@ impl State {
                         .extend(tracks.iter().map(|track| track.rating_key.clone()));
                 }
                 self.queue.extend(tracks);
+                self.queue_edited = true;
                 if was_empty {
                     // Like the original, the first queued track is loaded (paused) in the player.
                     self.current = 0;
@@ -1037,7 +1084,7 @@ impl State {
             }
             2 => {
                 fastrand::shuffle(&mut tracks);
-                self.splice_play(ui, tx, tracks, 0);
+                self.play_from(ui, tx, tracks, 0);
             }
             3 if target >= 0 => self.save_tracks_to_playlist(ui, target as usize, &tracks),
             _ => {}
@@ -1143,7 +1190,7 @@ impl State {
             .or_else(|| self.artwork.get(&track.parent_rating_key));
         QueueTrack {
             title: track.title.as_str().into(),
-            artist: track.grandparent_title.as_str().into(),
+            artist: track.artist().into(),
             album: track.parent_title.as_str().into(),
             album_key: key.into(),
             time: clock(track.duration / 1000).into(),
@@ -1196,7 +1243,18 @@ impl State {
     }
 
     fn queue_album(&mut self, ui: &Sonic, tx: &Sender<Event>, index: usize) {
-        self.splice_play(ui, tx, self.tracks.clone(), index);
+        self.play_from(ui, tx, self.tracks.clone(), index);
+    }
+
+    /// Plays `tracks` (an album, search result or shuffle) from `selected`. If the
+    /// queue is just the last album played, it's replaced; if it was built by hand,
+    /// the new songs take the current song's place and the rest stays queued.
+    fn play_from(&mut self, ui: &Sonic, tx: &Sender<Event>, tracks: Vec<Entry>, selected: usize) {
+        if self.queue_edited {
+            self.splice_play(ui, tx, tracks, selected);
+        } else {
+            self.load_queue(ui, tx, tracks, selected);
+        }
     }
 
     fn splice_play(&mut self, ui: &Sonic, tx: &Sender<Event>, tracks: Vec<Entry>, selected: usize) {
@@ -1208,15 +1266,13 @@ impl State {
             return;
         }
         self.scrobble(tx);
-        let current = self.current.min(self.queue.len());
-        let end = (current + 1).min(self.queue.len());
-        self.queue.splice(current..end, tracks);
+        let index = place_tracks(&mut self.queue, self.current, true, tracks, selected);
         self.original_order.clear();
-        self.start(ui, tx, current + selected);
+        self.start(ui, tx, index);
         self.publish_queue(ui);
     }
 
-    fn load_queue(&mut self, ui: &Sonic, tx: &Sender<Event>, tracks: Vec<Entry>, index: usize) {
+    fn load_queue(&mut self, ui: &Sonic, tx: &Sender<Event>, mut tracks: Vec<Entry>, mut index: usize) {
         let Some(selected) = tracks.get(index) else {
             return;
         };
@@ -1225,14 +1281,20 @@ impl State {
             return;
         }
         self.scrobble(tx);
-        self.queue = tracks;
         self.original_order.clear();
+        // Shuffle is on: the chosen song plays first, then the rest in a random
+        // order (turning shuffle off puts them back in order).
+        if self.shuffled {
+            self.original_order = tracks.iter().map(|track| track.rating_key.clone()).collect();
+            let chosen = tracks.remove(index);
+            fastrand::shuffle(&mut tracks);
+            tracks.insert(0, chosen);
+            index = 0;
+        }
+        let index = place_tracks(&mut self.queue, self.current, false, tracks, index);
+        self.queue_edited = false;
         self.start(ui, tx, index);
         self.publish_queue(ui);
-    }
-
-    fn index_of(&self, key: &str) -> Option<usize> {
-        self.queue.iter().position(|track| track.rating_key == key)
     }
 
     fn scrobble(&mut self, tx: &Sender<Event>) {
@@ -1290,8 +1352,35 @@ impl State {
             }
             self.start(ui, tx, index);
         } else if finished {
+            self.queue_ended = true;
             ui.set_status("End of queue".into());
         }
+    }
+
+    /// A song failed to open: where it was meant to start (and whether paused)
+    /// no longer applies to whatever plays next.
+    fn forget_resume(&mut self) {
+        self.resume = None;
+        self.resume_clock = None;
+        self.pause_after_start = false;
+    }
+
+    /// Stops the sound but keeps the queue (the end of the queue was removed).
+    fn stop_playback(&mut self, ui: &Sonic) {
+        self.cancel_handoff();
+        self.discard_prefetch();
+        self.cancel_audio.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        self.loading = false;
+        self.seeking = false;
+        self.pending_seek = None;
+        ui.set_track_loading(false);
+        if let Some(player) = &mut self.player {
+            player.sink.stop();
+            player.sink = Arc::new(Sink::connect_new(player._stream.mixer()));
+            player.download = None;
+        }
+        ui.set_playing(false);
     }
 
     fn cancel_handoff(&mut self) {
@@ -1334,6 +1423,7 @@ impl State {
         ui.set_track_loading(false);
         ui.set_playback_error("".into());
         self.queue.clear();
+        self.queue_edited = false;
         self.playback_restored = true;
         self.original_order.clear();
         self.history.clear();
@@ -1488,6 +1578,8 @@ impl State {
 
     fn start(&mut self, ui: &Sonic, tx: &Sender<Event>, index: usize) {
         self.cancel_handoff();
+        // Trying the song (again) is a fresh start, in a jam too.
+        self.jam_failed = None;
         self.start_track(ui, tx, index, None);
     }
 
@@ -1519,6 +1611,7 @@ impl State {
         self.seeking = false;
         self.pending_seek = None;
         self.current = index;
+        self.queue_ended = false;
         self.last_moved = Instant::now();
         self.stall_restarts = 0;
         // The next song is preloaded for gapless playback (and saved to the disk
@@ -1542,7 +1635,7 @@ impl State {
         }
         ui.set_track_key(track.rating_key.as_str().into());
         ui.set_track_title(track.title.as_str().into());
-        ui.set_track_artist(track.grandparent_title.as_str().into());
+        ui.set_track_artist(track.artist().into());
         ui.set_position(0.0);
         ui.set_duration(0.0);
         ui.set_elapsed("0:00".into());
@@ -1683,7 +1776,19 @@ impl State {
                         if !self.loading {
                             self.discard_prefetch();
                         }
-                        self.invalidate_library_cache(ui, tx);
+                        // Only the address changed, not the library: keep the
+                        // loaded tracks (search needs them) and covers, and give
+                        // covers that failed over the old address another try.
+                        self.cache_generation += 1;
+                        self.tracks_pending.clear();
+                        self.pending_art.clear();
+                        self.missing_art.clear();
+                        self.track_art_changed = true;
+                        self.fetch_tracks(ui.get_selected_key().as_str(), tx);
+                        // The network may have changed: reconnect the jam too.
+                        if let Some(jam) = &self.jam {
+                            jam.refresh();
+                        }
                         ui.set_connection_status("Connection refreshed.".into());
                     }
                     Err(error) => ui.set_connection_status(
@@ -1695,6 +1800,8 @@ impl State {
                 ui.set_connecting(false);
                 match result {
                     Ok((plex, albums)) => {
+                        // Covers that failed while offline get another try.
+                        self.missing_art.clear();
                         self.sync_library(plex.clone(), &albums, tx);
                         self.start_jam(&plex, tx);
                         let changed = self.plex_albums != albums;
@@ -1851,7 +1958,18 @@ impl State {
             Event::Jam(jam::Message::Status(text)) => ui.set_jam_status(text.into()),
             Event::Jam(jam::Message::Snapshot(snapshot, received)) => {
                 self.publish_jam(ui, &snapshot);
-                self.apply_jam(ui, tx, &snapshot, received, false);
+                if std::mem::take(&mut self.jam_join_pending) {
+                    ui.set_jam_status("".into());
+                    // Join pressed before this arrived: play along if a jam is
+                    // going, otherwise start it with your queue.
+                    if jam_is_going(&snapshot) {
+                        self.apply_jam(ui, tx, &snapshot, received, true);
+                    } else {
+                        self.push_jam(ui);
+                    }
+                } else {
+                    self.apply_jam(ui, tx, &snapshot, received, false);
+                }
                 self.jam_snapshot = Some((snapshot, received));
             }
             Event::AudioDevices(default, all) => {
@@ -1906,6 +2024,8 @@ impl State {
             }
             Event::SeekFinished(generation, error) if generation == self.generation => {
                 self.seeking = false;
+                // Let the position settle before comparing it with the jam's.
+                self.jam_quiet_until = self.jam_quiet_until.max(Instant::now() + Duration::from_millis(600));
                 if let Some(position) = self.pending_seek.take() {
                     self.seek(tx, position);
                 } else if let Some(error) = error {
@@ -1920,18 +2040,45 @@ impl State {
                     self.play(audio)?;
                     Ok(duration)
                 });
+                let in_jam = self.jam.as_ref().is_some_and(jam::Jam::joined);
                 match result {
-                    Ok(duration) => self.audio_started(ui, tx, duration),
-                    // Deleted from Plex since the library was saved: move on.
-                    Err(err) if err.to_string().contains("404") => {
-                        ui.set_status("That song isn't on Plex anymore; skipped it.".into());
+                    Ok(duration) => {
+                        self.missing_skips = 0;
+                        // It plays after all: share what you do with it again.
+                        self.jam_failed = None;
+                        self.audio_started(ui, tx, duration);
+                    }
+                    // In a jam, this app failing isn't a reason for everyone to
+                    // pause or skip: wait for the jam's next song instead.
+                    Err(err) if in_jam => {
+                        self.forget_resume();
+                        self.jam_failed = self.queue.get(self.current).map(|track| track.rating_key.clone());
+                        ui.set_playback_error(
+                            format!("Can't play this song here ({err}). You'll rejoin at the next song.").into(),
+                        );
+                    }
+                    // Deleted from Plex since the library was saved: move on
+                    // (but not round and round a queue of missing songs).
+                    Err(err) if is_not_found(&err) => {
+                        self.forget_resume();
                         if let Some(track) = self.queue.get(self.current) {
                             let album = track.parent_rating_key.clone();
                             self.loaded_tracks.remove(&album);
                         }
-                        self.advance(ui, tx, true);
+                        self.missing_skips += 1;
+                        let next = self.current + 1;
+                        if self.missing_skips >= self.queue.len() || (next >= self.queue.len() && self.repeat_mode == 0) {
+                            self.missing_skips = 0;
+                            ui.set_playback_error("These songs aren't on Plex anymore.".into());
+                        } else {
+                            ui.set_status("That song isn't on Plex anymore; skipped it.".into());
+                            self.start(ui, tx, next % self.queue.len());
+                        }
                     }
-                    Err(err) => ui.set_playback_error(format!("Playback: {err}").into()),
+                    Err(err) => {
+                        self.forget_resume();
+                        ui.set_playback_error(format!("Playback: {err}").into());
+                    }
                 }
             }
             _ => {}
@@ -2114,10 +2261,28 @@ impl State {
         ui.set_jam_joined(self.jam.as_ref().is_some_and(jam::Jam::joined));
     }
 
+    /// Whether this app is playing (or loading a song it will play).
+    fn jam_playing(&self, ui: &Sonic) -> bool {
+        ui.get_playing() || (self.loading && !self.pause_after_start)
+    }
+
+    /// Stops listening along entirely (signing out, or a different account).
+    fn end_jam(&mut self, ui: &Sonic) {
+        if let Some(jam) = self.jam.take() {
+            jam.stop();
+        }
+        self.jam_snapshot = None;
+        self.jam_failed = None;
+        self.jam_join_pending = false;
+        ui.set_jam_joined(false);
+        ui.set_jam_members(ModelRc::default());
+        ui.set_jam_status("".into());
+    }
+
     /// Shares this app's queue and playback with the jam.
     fn push_jam(&mut self, ui: &Sonic) {
+        let playing = self.jam_playing(ui);
         let Some(jam) = &self.jam else { return };
-        let playing = ui.get_playing() || self.loading;
         let playback = jam::Playback {
             queue: self.queue.clone(),
             current: self.current,
@@ -2126,6 +2291,7 @@ impl State {
             ..Default::default()
         };
         self.jam_sig = (playback.keys(), self.current, playing);
+        self.jam_pushed_at = Instant::now();
         jam.push(playback);
     }
 
@@ -2145,20 +2311,41 @@ impl State {
             return;
         }
         let position = snapshot.position_now(received);
+        if state.queue.is_empty() {
+            // Someone cleared the jam's queue: stop here too.
+            if !self.queue.is_empty() {
+                self.scrobble(tx);
+                self.stop_and_clear(ui);
+            }
+            self.jam_sig = (Vec::new(), 0, false);
+            self.jam_quiet_until = Instant::now() + Duration::from_secs(3);
+            return;
+        }
         let keys = state.keys();
         let local: Vec<String> = self.queue.iter().map(|track| track.rating_key.clone()).collect();
         if local != keys {
             self.queue = state.queue.clone();
+            // A shared queue: never wipe it just because someone plays an album.
+            self.queue_edited = true;
             self.original_order.clear();
             self.publish_queue(ui);
         }
         let loaded = self.player.as_ref().is_some_and(|player| !player.sink.empty()) || self.loading;
         if state.current < self.queue.len() {
-            if self.current != state.current || !loaded {
-                self.resume = Some((self.queue[state.current].rating_key.clone(), position));
+            let key = self.queue[state.current].rating_key.clone();
+            let failed_here = self.jam_failed.as_ref() == Some(&key);
+            if !failed_here {
+                self.jam_failed = None;
+            }
+            if self.current != state.current || (!loaded && !failed_here) {
+                self.jam_failed = None;
+                self.resume = Some((key, position));
+                self.resume_clock = Some(Instant::now());
                 self.pause_after_start = !state.playing;
                 self.started_at = None;
                 self.start(ui, tx, state.current);
+            } else if failed_here {
+                // Can't play this one here; wait for the jam's next song.
             } else {
                 if let Some(player) = &self.player {
                     if state.playing && player.sink.is_paused() {
@@ -2177,27 +2364,87 @@ impl State {
                 }
             }
         }
-        self.jam_sig = (keys, state.current, state.playing);
+        // What this app now plays, so the next tick doesn't see a difference to
+        // share (even when the jam's song couldn't be applied here).
+        let local = self.queue.iter().map(|track| track.rating_key.clone()).collect();
+        self.jam_sig = (local, self.current, state.playing);
         self.jam_seen = (position, Instant::now(), state.playing);
         self.jam_quiet_until = Instant::now() + Duration::from_secs(3);
+        self.jam_drift_checked = Instant::now();
     }
 
     /// Each tick while in a jam: share anything you changed (queue, song,
-    /// play/pause, a seek).
-    fn jam_tick(&mut self, ui: &Sonic) {
+    /// play/pause, a seek), and stay in time with everyone.
+    fn jam_tick(&mut self, ui: &Sonic, tx: &Sender<Event>) {
         let joined = self.jam.as_ref().is_some_and(jam::Jam::joined);
         let position = ui.get_position();
         let (seen, at, was_playing) = self.jam_seen;
         self.jam_seen = (position, Instant::now(), ui.get_playing());
-        if !joined || Instant::now() < self.jam_quiet_until {
+        if !joined {
+            self.jam_dirty = false;
             return;
         }
-        let playing = ui.get_playing() || self.loading;
+        let playing = self.jam_playing(ui);
         let sig = (self.queue.iter().map(|track| track.rating_key.clone()).collect::<Vec<_>>(), self.current, playing);
+        // This app couldn't play the jam's song: that isn't news for everyone.
+        if self.jam_failed.is_some()
+            && self.jam_failed.as_deref() == self.queue.get(self.current).map(|track| track.rating_key.as_str())
+        {
+            self.jam_sig = sig;
+            return;
+        }
+        // Loading or seeking moves the position on its own; that isn't a change,
+        // but picking another song or pausing is.
+        if self.loading || self.seeking {
+            if Instant::now() >= self.jam_quiet_until && sig != self.jam_sig {
+                self.push_jam(ui);
+            }
+            return;
+        }
+        if std::mem::take(&mut self.jam_dirty) {
+            self.push_jam(ui);
+            return;
+        }
+        if Instant::now() < self.jam_quiet_until {
+            return;
+        }
         let expected = if was_playing { seen + at.elapsed().as_secs_f32() } else { seen };
-        let seeked = !self.loading && (position - expected).abs() > 2.5;
+        let seeked = (position - expected).abs() > 2.5;
         if sig != self.jam_sig || seeked {
             self.push_jam(ui);
+            return;
+        }
+        self.correct_jam_drift(ui, tx);
+    }
+
+    /// Every 10 seconds, if this app has drifted more than a second from the
+    /// jam (a slow load, a buffering hiccup), it quietly seeks back in line.
+    fn correct_jam_drift(&mut self, ui: &Sonic, tx: &Sender<Event>) {
+        if self.jam_drift_checked.elapsed() < Duration::from_secs(10) || !ui.get_playing() {
+            return;
+        }
+        self.jam_drift_checked = Instant::now();
+        let Some((snapshot, received)) = &self.jam_snapshot else { return };
+        // Your own last change hasn't come back from the relay yet: this jam
+        // position is out of date, don't pull you back to it.
+        if *received < self.jam_pushed_at {
+            return;
+        }
+        let Some(state) = &snapshot.state else { return };
+        let same_song = state.current == self.current
+            && state.queue.get(state.current).map(|t| &t.rating_key)
+                == self.queue.get(self.current).map(|t| &t.rating_key);
+        if !same_song || !state.playing {
+            return;
+        }
+        let target = snapshot.position_now(*received);
+        let position = ui.get_position();
+        if (target - position).abs() > 1.0
+            && target < ui.get_duration() - 2.0
+            && let Ok(at) = Duration::try_from_secs_f32(target.max(0.0))
+        {
+            self.seek(tx, at);
+            self.jam_seen = (target, Instant::now(), true);
         }
     }
 
@@ -2238,14 +2485,23 @@ impl State {
     }
 
     fn audio_started(&mut self, ui: &Sonic, tx: &Sender<Event>, duration: Option<Duration>) {
-        if let Some((key, position)) = self.resume.take()
+        let resume_clock = self.resume_clock.take();
+        if let Some((key, mut position)) = self.resume.take()
             && self
                 .queue
                 .get(self.current)
                 .is_some_and(|track| track.rating_key == key)
         {
+            // A jam kept playing while this loaded: catch up by the load time.
+            if let Some(set_at) = resume_clock
+                && !self.pause_after_start
+            {
+                position += set_at.elapsed().as_secs_f32();
+            }
             self.seek(tx, Duration::from_secs_f32(position));
         }
+        // The jump to the resume spot isn't a seek to share.
+        self.jam_quiet_until = self.jam_quiet_until.max(Instant::now() + Duration::from_secs(1));
         let track = &mut self.queue[self.current];
         if track.duration == 0
             && let Some(duration) = duration
@@ -3200,6 +3456,14 @@ fn main() -> Result<()> {
         jam_sig: (Vec::new(), 0, false),
         jam_seen: (0.0, Instant::now(), false),
         jam_quiet_until: Instant::now(),
+        jam_failed: None,
+        jam_dirty: false,
+        jam_join_pending: false,
+        jam_drift_checked: Instant::now(),
+        jam_pushed_at: Instant::now(),
+        resume_clock: None,
+        missing_skips: 0,
+        queue_ended: false,
         reload_all_loudness: false,
         last_moved: Instant::now(),
         last_seen_position: 0.0,
@@ -3254,6 +3518,7 @@ fn main() -> Result<()> {
         track_art_changed: false,
         tracks: Vec::new(),
         queue: Vec::new(),
+        queue_edited: false,
         current: 0,
         original_order: Vec::new(),
         history: Vec::new(),
@@ -3383,7 +3648,7 @@ fn main() -> Result<()> {
             };
             let mut state = state.borrow_mut();
             if let Some(tracks) = state.loaded_tracks.get(key.as_str()).cloned() {
-                state.splice_play(&ui, &tx, tracks, index as usize);
+                state.play_from(&ui, &tx, tracks, index as usize);
             }
         }
     });
@@ -3408,7 +3673,7 @@ fn main() -> Result<()> {
                     .position(|&row| row == index)
                     .unwrap_or_default();
                 let shuffled = order.into_iter().map(|row| tracks[row].clone()).collect();
-                state.splice_play(&ui, &tx, shuffled, selected);
+                state.play_from(&ui, &tx, shuffled, selected);
             } else {
                 state.use_tracks(&ui, &tx, vec![track], action, target);
             }
@@ -3467,6 +3732,9 @@ fn main() -> Result<()> {
                 }
                 let album = &state.albums[index];
                 if (album.thumb.is_empty() && album.local_path.is_none())
+                    // A Plex cover before Plex connects would only fail (and then
+                    // stay blank); it loads once connected.
+                    || (album.local_path.is_none() && plex.is_none())
                     || state.artwork.contains_key(&album.rating_key)
                     || state.missing_art.contains(&album.rating_key)
                     || state.pending_art.contains(&album.rating_key)
@@ -3703,7 +3971,7 @@ fn main() -> Result<()> {
                     .into_iter()
                     .map(|row| state.tracks[row].clone())
                     .collect();
-                state.splice_play(&ui, &tx, tracks, selected);
+                state.play_from(&ui, &tx, tracks, selected);
                 return;
             }
             let tracks = vec![track];
@@ -3797,7 +4065,13 @@ fn main() -> Result<()> {
                 if state.queue.is_empty() {
                     state.queue_album(&ui, &tx, 0);
                 } else {
-                    let index = state.current;
+                    // After the queue ended, Play goes on to songs added since
+                    // (instead of replaying the last one).
+                    let index = if state.queue_ended && state.current + 1 < state.queue.len() {
+                        state.current + 1
+                    } else {
+                        state.current
+                    };
                     state.start(&ui, &tx, index);
                 }
             }
@@ -3818,9 +4092,7 @@ fn main() -> Result<()> {
                 return;
             };
             let mut state = state.borrow_mut();
-            if state.previous_from_history(&ui, &tx) {
-                return;
-            }
+            // Past halfway: start this song over.
             if ui.get_duration() > 0.0
                 && ui.get_position() >= ui.get_duration() / 2.0
                 && state
@@ -3830,9 +4102,15 @@ fn main() -> Result<()> {
             {
                 drop(state);
                 ui.invoke_seek(0.0);
-            } else {
-                let index = state.current.saturating_sub(1);
+                return;
+            }
+            // Otherwise the song before it in the queue, or from before this queue.
+            if state.current > 0 {
+                let index = state.current - 1;
                 state.start(&ui, &tx, index);
+            } else if !state.previous_from_history(&ui, &tx) && !state.queue.is_empty() {
+                state.jam_dirty = true;
+                state.start(&ui, &tx, 0);
             }
         }
     });
@@ -3840,7 +4118,10 @@ fn main() -> Result<()> {
         let (state, tx) = (state.clone(), tx.clone());
         move |seconds| {
             if let Ok(position) = Duration::try_from_secs_f32(seconds.max(0.0)) {
-                state.borrow_mut().seek(&tx, position);
+                let mut state = state.borrow_mut();
+                // Your own seek: share it with the jam.
+                state.jam_dirty = true;
+                state.seek(&tx, position);
             }
         }
     });
@@ -3870,21 +4151,14 @@ fn main() -> Result<()> {
             if from == to || from >= state.queue.len() || to >= state.queue.len() {
                 return;
             }
-            let current = state
-                .queue
-                .get(state.current)
-                .map(|track| track.rating_key.clone());
             let entry = state.queue.remove(from);
             state.queue.insert(to, entry);
+            state.queue_edited = true;
             state.original_order.clear();
-            if current.as_deref() != Some(state.queue[0].rating_key.as_str()) {
-                state.current = current
-                    .as_deref()
-                    .and_then(|key| state.index_of(key))
-                    .unwrap_or_default();
-                state.start(&ui, &tx, 0);
-            } else {
-                state.current = 0;
+            match queue_after_move(state.current, from, to) {
+                QueueMove::Follow(current) => state.current = current,
+                // A song dropped onto the playing spot plays now.
+                QueueMove::PlayNow(index) => state.start(&ui, &tx, index),
             }
             state.publish_queue(&ui);
         }
@@ -3902,13 +4176,25 @@ fn main() -> Result<()> {
                 state.scrobble(&tx);
             }
             state.queue.remove(row);
+            state.queue_edited = true;
             state.original_order.clear();
             if state.queue.is_empty() {
                 state.stop_and_clear(&ui);
             } else {
                 if row == state.current {
-                    let next = row.min(state.queue.len() - 1);
-                    state.start(&ui, &tx, next);
+                    if row < state.queue.len() {
+                        // The next song takes its place (paused if it was paused).
+                        state.pause_after_start = !ui.get_playing();
+                        state.start(&ui, &tx, row);
+                    } else if state.repeat_mode == 1 {
+                        state.start(&ui, &tx, 0);
+                    } else {
+                        // It was the last song: stop at the end of the queue.
+                        state.stop_playback(&ui);
+                        state.current = row - 1;
+                        state.queue_ended = true;
+                        ui.set_status("End of queue".into());
+                    }
                 } else if row < state.current {
                     state.current -= 1;
                 }
@@ -3943,7 +4229,11 @@ fn main() -> Result<()> {
                     .iter()
                     .map(|track| track.rating_key.clone())
                     .collect();
-                fastrand::shuffle(&mut order);
+                // Only what's still to come: the playing song stays put, and songs
+                // already played don't get mixed back in (or push upcoming ones
+                // behind the playing song, where they'd never play).
+                let upcoming = (state.current + 1).min(order.len());
+                fastrand::shuffle(&mut order[upcoming..]);
             } else if !state.original_order.is_empty() {
                 let mut positions = HashMap::<&str, std::collections::VecDeque<usize>>::new();
                 for (index, key) in state.original_order.iter().enumerate() {
@@ -4281,6 +4571,9 @@ fn main() -> Result<()> {
                 return;
             }
             let mut state = state.borrow_mut();
+            // Leave the jam first, so clearing the queue here doesn't clear it
+            // for everyone (and a different account gets its own jam).
+            state.end_jam(&ui);
             state.scrobble(&tx);
             state.stop_and_clear(&ui);
             let forget = Plex::forget();
@@ -4559,16 +4852,24 @@ fn main() -> Result<()> {
             if jam.joined() {
                 jam.leave();
                 ui.set_jam_joined(false);
+                state.jam_join_pending = false;
+                state.jam_failed = None;
+                ui.set_jam_status("".into());
                 return;
             }
             jam.join();
             ui.set_jam_joined(true);
-            // Join what's playing in the jam, or start it with your queue.
+            // Join what's playing in the jam, or start it with your queue. Before
+            // the first look at the jam, wait for it rather than overwrite it.
             match state.jam_snapshot.clone() {
-                Some((snapshot, received)) if snapshot.state.is_some() => {
+                Some((snapshot, received)) if jam_is_going(&snapshot) => {
                     state.apply_jam(&ui, &tx, &snapshot, received, true);
                 }
-                _ => state.push_jam(&ui),
+                Some(_) => state.push_jam(&ui),
+                None => {
+                    state.jam_join_pending = true;
+                    ui.set_jam_status("Joining…".into());
+                }
             }
         }
     });
@@ -4603,11 +4904,8 @@ fn main() -> Result<()> {
             let server_changed = state.data.preferences.jam_server != ui.get_jam_server().trim();
             state.save(&ui, "Saved listen along settings.");
             if server_changed {
-                // Reconnect through the new address.
-                if let Some(jam) = state.jam.take() {
-                    jam.stop();
-                }
-                ui.set_jam_joined(false);
+                // Reconnect through the new address, forgetting the old jam.
+                state.end_jam(&ui);
                 if let Some(plex) = state.plex.clone() {
                     state.start_jam(&plex, &tx);
                 }
@@ -4830,7 +5128,7 @@ fn main() -> Result<()> {
                     .get(state.current)
                     .map(|track| discord::Presence {
                         title: track.title.clone(),
-                        artist: track.grandparent_title.clone(),
+                        artist: track.artist().to_owned(),
                         album: track.parent_title.clone(),
                     })
             } else {
@@ -4850,7 +5148,7 @@ fn main() -> Result<()> {
         state.preload_next(&ui, &tx);
         state.watch_playback(&ui, &tx);
         state.idle_upkeep(&ui);
-        state.jam_tick(&ui);
+        state.jam_tick(&ui, &tx);
         state.refresh_track_art(&ui, &tx);
         media.update(&ui, state.queue.get(state.current));
     });
@@ -4886,18 +5184,143 @@ fn main() -> Result<()> {
         let _ = slint::quit_event_loop();
     });
     ui.run()?;
-    exit_state.borrow_mut().flush_session(&ui, true)?;
+    // A failed save is no reason to skip the rest (saving tracks, leaving the
+    // jam, restarting into an update).
+    if let Err(error) = exit_state.borrow_mut().flush_session(&ui, true) {
+        eprintln!("Sonic couldn't save the session: {error:#}");
+    }
+    // A save from just before quitting may still be on its way to disk.
+    library::flush();
     exit_state.borrow().write_tracks_now();
     // Leave the jam on the way out.
-    if let Some(jam) = exit_state.borrow().jam.clone() {
-        jam.leave();
-        thread::sleep(Duration::from_millis(400));
+    if let Some(jam) = exit_state.borrow().jam.clone()
+        && jam.joined()
+    {
+        jam.leave_now();
     }
     // Let go of the single-instance lock (owned by the main timer) first so the
     // new copy can start.
     drop(timer);
     update::relaunch_if_requested();
     Ok(())
+}
+
+/// Whether a jam is going that you can join: someone is sharing a queue. (An
+/// emptied queue doesn't count: joining shouldn't clear yours.)
+fn jam_is_going(snapshot: &jam::Snapshot) -> bool {
+    snapshot.state.as_ref().is_some_and(|state| !state.queue.is_empty())
+}
+
+/// Whether Plex answered "not found" (the song was deleted). Only the HTTP status
+/// counts: an error message that merely contains "404" (say, in a URL) doesn't.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+            == Some(reqwest::StatusCode::NOT_FOUND)
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum QueueMove {
+    /// The playing song keeps playing; it's now at this index.
+    Follow(usize),
+    /// Another song was dropped onto the playing spot: start it.
+    PlayNow(usize),
+}
+
+/// After moving the queue row `from` to `to`, where the playing song (at
+/// `current` before the move) ended up, or which song should start instead.
+fn queue_after_move(current: usize, from: usize, to: usize) -> QueueMove {
+    if from == current {
+        QueueMove::Follow(to)
+    } else if to == current && from > current {
+        // Dragged up onto the playing row: it plays now; the old song is next.
+        QueueMove::PlayNow(current)
+    } else if from < current && to >= current {
+        QueueMove::Follow(current - 1)
+    } else if from > current && to < current {
+        QueueMove::Follow(current + 1)
+    } else {
+        QueueMove::Follow(current)
+    }
+}
+
+/// Puts `tracks` in the queue to play from `selected`, and returns the queue index
+/// to start. With `keep_rest`, they replace only the current song, so whatever was
+/// queued around it stays; otherwise they become the whole queue.
+fn place_tracks(
+    queue: &mut Vec<Entry>,
+    current: usize,
+    keep_rest: bool,
+    tracks: Vec<Entry>,
+    selected: usize,
+) -> usize {
+    if !keep_rest {
+        *queue = tracks;
+        return selected;
+    }
+    let current = current.min(queue.len());
+    let end = (current + 1).min(queue.len());
+    queue.splice(current..end, tracks);
+    current + selected
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn songs(album: &str, count: usize) -> Vec<Entry> {
+        (0..count)
+            .map(|i| Entry {
+                rating_key: format!("{album}{i}"),
+                ..Entry::default()
+            })
+            .collect()
+    }
+
+    fn keys(queue: &[Entry]) -> Vec<&str> {
+        queue.iter().map(|track| track.rating_key.as_str()).collect()
+    }
+
+    #[test]
+    fn playing_another_album_replaces_a_plain_album_queue() {
+        let mut queue = songs("a", 4);
+        let start = place_tracks(&mut queue, 1, false, songs("b", 3), 2);
+        assert_eq!(keys(&queue), ["b0", "b1", "b2"]);
+        assert_eq!(start, 2);
+    }
+
+    #[test]
+    fn playing_an_album_keeps_songs_queued_by_hand() {
+        // Playing a0, with x0 and x1 added by hand after the album.
+        let mut queue = songs("a", 2);
+        queue.extend(songs("x", 2));
+        let start = place_tracks(&mut queue, 0, true, songs("b", 3), 1);
+        assert_eq!(keys(&queue), ["b0", "b1", "b2", "a1", "x0", "x1"]);
+        assert_eq!(start, 1);
+    }
+
+    #[test]
+    fn moving_queue_rows_keeps_the_playing_song() {
+        // Playing index 3 of 10; moving later songs around doesn't touch it.
+        assert_eq!(queue_after_move(3, 7, 5), QueueMove::Follow(3));
+        // Moving an earlier (played) song after it shifts it back one.
+        assert_eq!(queue_after_move(3, 1, 6), QueueMove::Follow(2));
+        // Moving a later song before it shifts it forward one.
+        assert_eq!(queue_after_move(3, 6, 1), QueueMove::Follow(4));
+        // Moving the playing song itself.
+        assert_eq!(queue_after_move(3, 3, 5), QueueMove::Follow(5));
+        // Dropping a song onto the playing row plays it.
+        assert_eq!(queue_after_move(3, 6, 3), QueueMove::PlayNow(3));
+    }
+
+    #[test]
+    fn keeping_the_rest_of_an_empty_queue_just_plays_the_songs() {
+        let mut queue = Vec::new();
+        let start = place_tracks(&mut queue, 0, true, songs("b", 2), 1);
+        assert_eq!(keys(&queue), ["b0", "b1"]);
+        assert_eq!(start, 1);
+    }
 }
 
 #[cfg(test)]

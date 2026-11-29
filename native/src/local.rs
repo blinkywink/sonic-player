@@ -31,22 +31,45 @@ pub fn scan() -> Result<Vec<(Entry, Vec<Entry>)>> {
 pub fn scan_folders(roots: &[PathBuf]) -> Result<Vec<(Entry, Vec<Entry>)>> {
     let default = folder().ok();
     let mut albums = Vec::new();
+    // One folder that can't be read doesn't hide the others.
+    let mut first_error = None;
+    let mut scanned_any = false;
     for root in roots {
-        if default.as_ref() == Some(root) {
-            fs::create_dir_all(root)?;
+        if default.as_ref() == Some(root)
+            && let Err(error) = fs::create_dir_all(root)
+        {
+            first_error.get_or_insert(error.into());
+            continue;
         }
         if root.is_dir() {
-            albums.extend(scan_folder(root.clone())?);
+            match scan_folder(root.clone()) {
+                Ok(found) => {
+                    scanned_any = true;
+                    albums.extend(found);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
     }
-    Ok(albums)
+    match first_error {
+        Some(error) if !scanned_any => Err(error),
+        _ => Ok(albums),
+    }
 }
 
 fn scan_folder(root: PathBuf) -> Result<Vec<(Entry, Vec<Entry>)>> {
     let mut groups: BTreeMap<(String, String), Vec<Entry>> = BTreeMap::new();
+    // The folder itself must be readable; a subfolder that isn't (like
+    // "System Volume Information" on a drive) is just skipped.
+    fs::read_dir(&root)?;
     let mut folders = vec![root];
     while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(&folder)?.flatten() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };

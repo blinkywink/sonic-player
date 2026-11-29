@@ -7,7 +7,7 @@ use crate::plex::Entry;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -48,6 +48,9 @@ pub struct Member {
 
 #[derive(Clone, Deserialize)]
 pub struct Snapshot {
+    /// Changes when the relay restarts (its versions then start over).
+    #[serde(default)]
+    pub epoch: String,
     pub version: u64,
     pub server_now: u64,
     pub state: Option<Playback>,
@@ -75,6 +78,21 @@ pub enum Message {
     Status(String),
 }
 
+/// What's waiting to go to the relay. Only the newest of each kind matters, so a
+/// burst of changes sends just the last one, in order, from a single thread.
+#[derive(Default)]
+struct Outbox {
+    leave: bool,
+    member: bool,
+    state: Option<Playback>,
+}
+
+impl Outbox {
+    fn is_empty(&self) -> bool {
+        !self.leave && !self.member && self.state.is_none()
+    }
+}
+
 struct Inner {
     http: reqwest::blocking::Client,
     candidates: Vec<String>,
@@ -84,7 +102,13 @@ struct Inner {
     me: Mutex<(String, String)>,
     joined: AtomicBool,
     stopped: AtomicBool,
+    /// The newest snapshot delivered: (relay epoch, version).
+    seen: Mutex<(String, u64)>,
     version: AtomicU64,
+    outbox: Mutex<Outbox>,
+    outbox_ready: Condvar,
+    /// A status message is showing, to clear once things work again.
+    status_shown: AtomicBool,
     send: Box<dyn Fn(Message) + Send + Sync>,
 }
 
@@ -118,12 +142,123 @@ impl Jam {
             me: Mutex::new((name, avatar)),
             joined: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            seen: Mutex::new((String::new(), 0)),
             version: AtomicU64::new(0),
+            outbox: Mutex::new(Outbox::default()),
+            outbox_ready: Condvar::new(),
+            status_shown: AtomicBool::new(false),
             send: Box::new(send),
         }));
         let watcher = jam.clone();
         thread::spawn(move || watcher.watch());
+        let sender = jam.clone();
+        thread::spawn(move || sender.send_loop());
         jam
+    }
+
+    /// Back from the background or after the network changed: check in and get
+    /// the current jam right away instead of waiting on a stale connection.
+    pub fn refresh(&self) {
+        if self.joined() {
+            self.check_in_later();
+        }
+        let jam = self.clone();
+        thread::spawn(move || {
+            let Some(base) = jam.base() else { return };
+            if let Ok(snapshot) = jam.get_state(&base, 0, Duration::from_secs(10)) {
+                jam.status("");
+                // Delivered even if nothing changed, so the app can catch up, but
+                // never if something newer arrived meanwhile (it would undo it).
+                let older = jam.0.seen.lock().is_ok_and(|seen| {
+                    !snapshot.epoch.is_empty() && snapshot.epoch == seen.0 && snapshot.version < seen.1
+                });
+                jam.remember(&snapshot);
+                if !older && !jam.0.stopped.load(Ordering::Relaxed) {
+                    (jam.0.send)(Message::Snapshot(snapshot, Instant::now()));
+                }
+            }
+        });
+    }
+
+    /// Queues a check-in, if still joined. Checked under the outbox lock, so a
+    /// check-in racing with Leave can't sign you back in.
+    fn check_in_later(&self) {
+        self.queue(|outbox| {
+            if self.joined() {
+                outbox.member = true;
+            }
+        });
+    }
+
+    fn queue(&self, change: impl FnOnce(&mut Outbox)) {
+        if let Ok(mut outbox) = self.0.outbox.lock() {
+            change(&mut outbox);
+        }
+        self.0.outbox_ready.notify_all();
+    }
+
+    /// Sends what's in the outbox, oldest kind first; anything that fails stays
+    /// (unless something newer replaced it) and is retried.
+    fn send_loop(&self) {
+        loop {
+            let work = {
+                let Ok(mut outbox) = self.0.outbox.lock() else { return };
+                while outbox.is_empty() {
+                    if self.0.stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    outbox = match self.0.outbox_ready.wait_timeout(outbox, Duration::from_secs(1)) {
+                        Ok((outbox, _)) => outbox,
+                        Err(_) => return,
+                    };
+                }
+                std::mem::take(&mut *outbox)
+            };
+            let stopping = self.0.stopped.load(Ordering::Relaxed);
+            let leave_ok = !work.leave || self.post("/jam/leave", &serde_json::json!({ "client": self.0.client }));
+            let member_ok = !work.member || {
+                let (name, avatar) = self.0.me.lock().map(|me| me.clone()).unwrap_or_default();
+                self.post(
+                    "/jam/member",
+                    &serde_json::json!({ "client": self.0.client, "name": name, "avatar": avatar }),
+                )
+            };
+            let state_ok = match &work.state {
+                Some(state) if self.joined() => {
+                    self.post("/jam/state", &serde_json::json!({ "client": self.0.client, "state": state }))
+                }
+                _ => true,
+            };
+            if stopping || (leave_ok && member_ok && state_ok) {
+                continue;
+            }
+            // Put back what failed, unless something newer is already waiting,
+            // and try again in a couple of seconds (sooner for a new change).
+            if let Ok(mut outbox) = self.0.outbox.lock() {
+                outbox.leave |= !leave_ok && !outbox.member;
+                outbox.member |= !member_ok && !outbox.leave && self.joined();
+                if !state_ok && outbox.state.is_none() {
+                    outbox.state = work.state;
+                }
+                let _ = self.0.outbox_ready.wait_timeout(outbox, Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Leaves right now, waiting (briefly) for the relay: for quitting the app,
+    /// when there's no time for the background sender.
+    pub fn leave_now(&self) {
+        self.0.joined.store(false, Ordering::Relaxed);
+        self.queue(|outbox| *outbox = Outbox::default());
+        let Some(base) = self.0.base.lock().ok().and_then(|base| base.clone()) else { return };
+        let _ = self
+            .0
+            .http
+            .post(format!("{base}/jam/leave"))
+            .header("X-Plex-Token", &self.0.token)
+            .timeout(Duration::from_millis(800))
+            .json(&serde_json::json!({ "client": self.0.client }))
+            .send();
     }
 
     pub fn joined(&self) -> bool {
@@ -136,16 +271,18 @@ impl Jam {
 
     pub fn join(&self) {
         self.0.joined.store(true, Ordering::Relaxed);
-        let jam = self.clone();
-        thread::spawn(move || jam.check_in());
+        self.queue(|outbox| {
+            outbox.leave = false;
+            outbox.member = true;
+        });
     }
 
     pub fn leave(&self) {
         self.0.joined.store(false, Ordering::Relaxed);
-        let jam = self.clone();
-        thread::spawn(move || {
-            let body = serde_json::json!({ "client": jam.0.client });
-            jam.post("/jam/leave", &body);
+        self.queue(|outbox| {
+            outbox.member = false;
+            outbox.state = None;
+            outbox.leave = true;
         });
     }
 
@@ -155,8 +292,7 @@ impl Jam {
             *me = (name, avatar);
         }
         if self.joined() {
-            let jam = self.clone();
-            thread::spawn(move || jam.check_in());
+            self.check_in_later();
         }
     }
 
@@ -165,28 +301,35 @@ impl Jam {
         if !self.joined() {
             return;
         }
-        let jam = self.clone();
-        thread::spawn(move || {
-            let body = serde_json::json!({ "client": jam.0.client, "state": playback });
-            jam.post("/jam/state", &body);
-        });
+        self.queue(|outbox| outbox.state = Some(playback));
     }
 
+    /// Stops watching (leaving first, if joined). Nothing more is delivered.
     pub fn stop(&self) {
-        self.0.stopped.store(true, Ordering::Relaxed);
         if self.joined() {
             self.leave();
         }
+        self.0.stopped.store(true, Ordering::Relaxed);
+        self.0.outbox_ready.notify_all();
     }
 
-    fn check_in(&self) {
-        let (name, avatar) = self.0.me.lock().map(|me| me.clone()).unwrap_or_default();
-        let body = serde_json::json!({ "client": self.0.client, "name": name, "avatar": avatar });
-        self.post("/jam/member", &body);
+    /// Shows connection news, or clears it ("") if any is showing.
+    fn status(&self, text: &str) {
+        if self.0.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        if text.is_empty() {
+            if self.0.status_shown.swap(false, Ordering::AcqRel) {
+                (self.0.send)(Message::Status(String::new()));
+            }
+        } else {
+            self.0.status_shown.store(true, Ordering::Release);
+            (self.0.send)(Message::Status(text.to_owned()));
+        }
     }
 
-    fn post(&self, path: &str, body: &serde_json::Value) {
-        let Some(base) = self.base() else { return };
+    fn post(&self, path: &str, body: &serde_json::Value) -> bool {
+        let Some(base) = self.base() else { return false };
         let result = self
             .0
             .http
@@ -194,19 +337,62 @@ impl Jam {
             .header("X-Plex-Token", &self.0.token)
             .timeout(Duration::from_secs(10))
             .json(body)
-            .send()
-            .and_then(|response| response.error_for_status())
-            .and_then(|response| response.json::<Snapshot>());
+            .send();
+        let result = match result {
+            Ok(response) if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                self.status("The queue is too big to share with the jam.");
+                // Retrying won't help.
+                return true;
+            }
+            Ok(response) => response.error_for_status().and_then(|response| response.json::<Snapshot>()),
+            Err(error) => Err(error),
+        };
         match result {
-            Ok(snapshot) => self.deliver(snapshot),
-            Err(_) => (self.0.send)(Message::Status("Can't reach the jam server right now.".into())),
+            Ok(snapshot) => {
+                self.status("");
+                self.deliver(snapshot);
+                true
+            }
+            Err(_) => {
+                self.status("Can't reach the jam server right now.");
+                false
+            }
         }
     }
 
+    fn get_state(&self, base: &str, since: u64, timeout: Duration) -> reqwest::Result<Snapshot> {
+        self.0
+            .http
+            .get(format!("{base}/jam/state"))
+            .query(&[("since", since.to_string()), ("client", self.0.client.clone())])
+            .header("X-Plex-Token", &self.0.token)
+            .timeout(timeout)
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json::<Snapshot>())
+    }
+
+    /// Records a snapshot as seen; returns whether it's newer than what was seen.
+    fn remember(&self, snapshot: &Snapshot) -> bool {
+        let Ok(mut seen) = self.0.seen.lock() else { return false };
+        // A restarted relay (new epoch) starts its versions over. Older relays
+        // send no epoch; then any different version counts, as before.
+        let newer = if snapshot.epoch.is_empty() {
+            snapshot.version != seen.1
+        } else {
+            snapshot.epoch != seen.0 || snapshot.version > seen.1
+        };
+        if newer {
+            *seen = (snapshot.epoch.clone(), snapshot.version);
+            self.0.version.store(snapshot.version, Ordering::Release);
+        }
+        newer
+    }
+
     fn deliver(&self, snapshot: Snapshot) {
-        // Any change counts (a restarted relay starts its versions over).
-        let previous = self.0.version.swap(snapshot.version, Ordering::AcqRel);
-        if snapshot.version != previous {
+        // An older answer arriving late (a slow poll after your own change) is
+        // ignored, so it can't undo something newer.
+        if self.remember(&snapshot) && !self.0.stopped.load(Ordering::Relaxed) {
             (self.0.send)(Message::Snapshot(snapshot, Instant::now()));
         }
     }
@@ -238,31 +424,20 @@ impl Jam {
         while !self.0.stopped.load(Ordering::Relaxed) {
             if self.joined() && last_check_in.elapsed() > Duration::from_secs(20) {
                 last_check_in = Instant::now();
-                self.check_in();
+                self.check_in_later();
             }
             let Some(base) = self.base() else {
-                (self.0.send)(Message::Status(
-                    "No jam server found. Check the jam server address in Settings.".into(),
-                ));
+                failures += 1;
+                self.status("No jam server found. Check the jam server address in Settings.");
                 thread::sleep(Duration::from_secs(10));
                 continue;
             };
             let since = self.0.version.load(Ordering::Acquire);
-            let result = self
-                .0
-                .http
-                .get(format!("{base}/jam/state"))
-                .query(&[("since", since.to_string()), ("client", self.0.client.clone())])
-                .header("X-Plex-Token", &self.0.token)
-                .send()
-                .and_then(|response| response.error_for_status())
-                .and_then(|response| response.json::<Snapshot>());
-            match result {
+            // The relay answers within 25 s; a little longer covers slow networks.
+            match self.get_state(&base, since, Duration::from_secs(35)) {
                 Ok(snapshot) => {
-                    if failures > 0 {
-                        (self.0.send)(Message::Status(String::new()));
-                    }
                     failures = 0;
+                    self.status("");
                     self.deliver(snapshot);
                 }
                 Err(_) => {
@@ -272,7 +447,7 @@ impl Jam {
                         if let Ok(mut base) = self.0.base.lock() {
                             *base = None;
                         }
-                        (self.0.send)(Message::Status("Reconnecting to the jam…".into()));
+                        self.status("Reconnecting to the jam…");
                     }
                     thread::sleep(Duration::from_secs(2));
                 }
@@ -281,14 +456,33 @@ impl Jam {
     }
 }
 
+/// The address inside a `*.plex.direct` name: `192-168-1-5.abc123.plex.direct`
+/// is 192.168.1.5 (IPv4 only).
+fn plex_direct_ip(host: &str) -> Option<String> {
+    let label = host.strip_suffix(".plex.direct")?.split('.').next()?;
+    let ip: std::net::Ipv4Addr = label.replace('-', ".").parse().ok()?;
+    Some(ip.to_string())
+}
+
+/// A home-network or loopback IPv4 address.
+fn private_host(ip: &str) -> bool {
+    ip.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local())
+}
+
 /// Relay addresses to try: the Plex machine directly (fast on the home network),
 /// then the address from Settings (works from anywhere).
 pub fn candidates(plex_server: Option<url::Url>, configured: &str) -> Vec<String> {
     let mut list = Vec::new();
-    if let Some(host) = plex_server.as_ref().and_then(|url| url.host_str().map(str::to_owned))
-        && !host.ends_with(".plex.direct")
-    {
-        list.push(format!("http://{host}:8790"));
+    if let Some(host) = plex_server.as_ref().and_then(|url| url.host_str().map(str::to_owned)) {
+        // Plex's secure names hide the machine's address; use it when it's on the
+        // home network (a public one would send the token over plain http).
+        match plex_direct_ip(&host) {
+            Some(ip) if private_host(&ip) => list.push(format!("http://{ip}:8790")),
+            Some(_) => {}
+            None if !host.ends_with(".plex.direct") => list.push(format!("http://{host}:8790")),
+            None => {}
+        }
     }
     let configured = configured.trim().trim_end_matches('/');
     if !configured.is_empty() {
@@ -369,6 +563,7 @@ mod tests {
     #[test]
     fn the_shared_position_moves_while_playing() {
         let snapshot = Snapshot {
+            epoch: String::new(),
             version: 2,
             server_now: 10_000,
             state: Some(Playback { playing: true, position: 30.0, position_at: 8_000, ..Default::default() }),
@@ -376,5 +571,108 @@ mod tests {
         };
         let at = snapshot.position_now(Instant::now());
         assert!((at - 32.0).abs() < 0.2, "{at}");
+    }
+
+    #[test]
+    fn plex_direct_names_give_the_home_address() {
+        let server = url::Url::parse("https://192-168-1-5.abc123.plex.direct:32400").unwrap();
+        assert_eq!(candidates(Some(server), ""), ["http://192.168.1.5:8790"]);
+        // A public address isn't sent the token over plain http.
+        let public = url::Url::parse("https://8-8-8-8.abc.plex.direct:32400").unwrap();
+        assert_eq!(candidates(Some(public), "jam.example.com"), ["https://jam.example.com"]);
+    }
+
+    fn jam() -> Jam {
+        Jam::start(Vec::new(), String::new(), "me".into(), String::new(), String::new(), |_| {})
+    }
+
+    fn snapshot(epoch: &str, version: u64) -> Snapshot {
+        Snapshot { epoch: epoch.into(), version, server_now: 0, state: None, members: Vec::new() }
+    }
+
+    #[test]
+    fn late_older_answers_are_ignored_but_a_restarted_relay_is_not() {
+        let jam = jam();
+        assert!(jam.remember(&snapshot("a", 10)));
+        assert!(!jam.remember(&snapshot("a", 9)));
+        assert!(!jam.remember(&snapshot("a", 10)));
+        assert!(jam.remember(&snapshot("b", 2)));
+        jam.stop();
+    }
+
+    /// Two apps in one jam through a real relay. Run the relay in test mode
+    /// (`JAM_TEST=1 python relay/relay.py`), then
+    /// `JAM_RELAY=http://127.0.0.1:8790 cargo test -- --ignored two_apps`.
+    #[test]
+    #[ignore]
+    fn two_apps_share_a_jam_through_the_relay() {
+        use std::sync::mpsc;
+        let Ok(relay) = std::env::var("JAM_RELAY") else { return };
+        let account = format!("test-{}", new_client_id());
+        let connect = |name: &str| {
+            let (tx, rx) = mpsc::channel();
+            let jam = Jam::start(
+                vec![relay.clone()],
+                account.clone(),
+                new_client_id(),
+                name.into(),
+                String::new(),
+                move |message| {
+                    let _ = tx.send(message);
+                },
+            );
+            (jam, rx)
+        };
+        // Waits for a snapshot that passes `check`, skipping others.
+        let wait = |rx: &mpsc::Receiver<Message>, check: &dyn Fn(&Snapshot) -> bool| -> Snapshot {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left).expect("no snapshot in time") {
+                    Message::Snapshot(snapshot, _) if check(&snapshot) => return snapshot,
+                    _ => {}
+                }
+            }
+        };
+        let (a, a_rx) = connect("A");
+        let (b, b_rx) = connect("B");
+        a.join();
+        b.join();
+        wait(&a_rx, &|s| s.members.len() == 2);
+        let song = |key: &str| Entry { rating_key: key.into(), ..Entry::default() };
+        a.push(Playback {
+            queue: vec![song("1"), song("2")],
+            current: 1,
+            playing: true,
+            position: 12.0,
+            ..Default::default()
+        });
+        let seen = wait(&b_rx, &|s| s.state.as_ref().is_some_and(|state| state.current == 1));
+        assert!(seen.position_now(Instant::now()) >= 12.0);
+        let state = seen.state.unwrap();
+        assert_eq!(state.keys(), ["1", "2"]);
+        assert_eq!(state.by, a.client());
+        // A quick burst sends only the newest.
+        for current in [0, 1, 0] {
+            b.push(Playback { queue: vec![song("1"), song("2")], current, ..Default::default() });
+        }
+        wait(&a_rx, &|s| s.state.as_ref().is_some_and(|state| state.current == 0 && state.by == b.client()));
+        b.leave();
+        wait(&a_rx, &|s| s.members.len() == 1);
+        a.stop();
+        b.stop();
+    }
+
+    #[test]
+    fn leaving_cancels_a_pending_join_and_the_other_way_round() {
+        let jam = jam();
+        jam.join();
+        jam.leave();
+        {
+            let outbox = jam.0.outbox.lock().unwrap();
+            // The sender thread may already have taken it; if not, it's a leave.
+            assert!(!outbox.member);
+        }
+        jam.stop();
     }
 }

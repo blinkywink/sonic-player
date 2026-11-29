@@ -1,7 +1,15 @@
 use crate::plex::Entry;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, io::BufReader, path::PathBuf};
+use std::{
+    env, fs,
+    io::{BufReader, Write},
+    path::PathBuf,
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Playlist {
@@ -111,6 +119,9 @@ pub struct PlaybackSnapshot {
     /// Seconds into the current track when the session was saved.
     #[serde(default)]
     pub position: f32,
+    /// The queue was changed by hand, not just an album that was played.
+    #[serde(default)]
+    pub edited: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -147,13 +158,78 @@ pub fn load() -> Result<LibraryData> {
     }
 }
 
+/// Each save gets the next number; a write never replaces a newer one on disk.
+static SAVES: AtomicU64 = AtomicU64::new(0);
+/// The newest save written, held while writing.
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+/// The newest save waiting for the background writer.
+static PENDING: Mutex<Option<(u64, Vec<u8>)>> = Mutex::new(None);
+static WAITING: Condvar = Condvar::new();
+
 pub fn save(data: &LibraryData) -> Result<()> {
+    let number = SAVES.fetch_add(1, Ordering::AcqRel) + 1;
+    write(number, &serde_json::to_vec(data)?)
+}
+
+/// Saves without waiting for the disk: the JSON is made here, and written on a
+/// background thread (the write and flush to disk can take a while, and this is
+/// called every few seconds while music plays). Only the newest is written.
+pub fn save_in_background(data: &LibraryData) -> Result<()> {
+    static WRITER: std::sync::Once = std::sync::Once::new();
+    let bytes = serde_json::to_vec(data)?;
+    let number = SAVES.fetch_add(1, Ordering::AcqRel) + 1;
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, bytes));
+    WAITING.notify_one();
+    WRITER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                let (number, bytes) = loop {
+                    if let Some(next) = pending.take() {
+                        break next;
+                    }
+                    pending = WAITING.wait(pending).unwrap_or_else(|e| e.into_inner());
+                };
+                // Hold the write lock before letting go of the pending one, so
+                // `flush` never sees "nothing pending" while this hasn't started.
+                let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                drop(pending);
+                let _ = write_locked(&mut written, number, &bytes);
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Waits until a background save in progress (or waiting) is on disk.
+pub fn flush() {
+    loop {
+        let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_none() {
+            break;
+        }
+        drop(pending);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(WRITTEN.lock());
+}
+
+fn write(number: u64, bytes: &[u8]) -> Result<()> {
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    write_locked(&mut written, number, bytes)
+}
+
+fn write_locked(written: &mut u64, number: u64, bytes: &[u8]) -> Result<()> {
+    if number <= *written {
+        return Ok(()); // A newer save is already on disk.
+    }
     let path = path().context("No user data directory")?;
     let parent = path.parent().context("No parent directory")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file_mut(), data)?;
+    file.as_file_mut().write_all(bytes)?;
     file.as_file_mut().sync_all()?;
     file.persist(path)?;
+    *written = number;
     Ok(())
 }
