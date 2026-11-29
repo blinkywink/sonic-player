@@ -585,7 +585,7 @@ impl State {
                 let artwork = if playlist.cover.is_empty() {
                     self.playlist_mosaic(playlist)
                 } else {
-                    decode_cover(&playlist.cover).map(Image::from_rgba8)
+                    custom_cover(&playlist.cover)
                 };
                 PlaylistCard {
                     name: playlist.name.as_str().into(),
@@ -653,7 +653,7 @@ impl State {
             let cover = if list.cover.is_empty() {
                 self.playlist_mosaic(list)
             } else {
-                decode_cover(&list.cover).map(Image::from_rgba8)
+                custom_cover(&list.cover)
             };
             ui.set_playlist_has_art(cover.is_some());
             ui.set_playlist_cover(cover.unwrap_or_default());
@@ -674,13 +674,13 @@ impl State {
     fn save(&mut self, ui: &Sonic, message: &str) {
         self.capture_preferences(ui);
         if !self.can_save {
-            ui.set_status(
-                "Saved data could not be read. Changes are only available this session.".into(),
+            ui.set_notice(
+                "Your saved data couldn't be read, so changes only last until Sonic closes.".into(),
             );
         } else {
             match library::save(&self.data) {
-                Ok(()) => ui.set_status(message.into()),
-                Err(error) => ui.set_status(format!("Could not save: {error}").into()),
+                Ok(()) => ui.set_notice(message.into()),
+                Err(error) => ui.set_playback_error(format!("Couldn't save: {error}").into()),
             }
         }
     }
@@ -833,7 +833,7 @@ impl State {
         ui.set_lyrics_status(if self.lyrics_key.is_empty() || !self.lyrics.is_empty() {
             "".into()
         } else if ui.get_online_lyrics() {
-            "No lyrics found for this track.".into()
+            "No lyrics found for this song.".into()
         } else {
             "No lyrics found. Online lookup is off in Settings.".into()
         });
@@ -850,7 +850,7 @@ impl State {
         self.queue_edited = false;
         // publish_queue also cancels a preloaded hand-off to the removed next track.
         self.publish_queue(ui);
-        ui.set_status("Up next cleared".into());
+        ui.set_notice("Up next cleared".into());
     }
 
     fn present_queued_track(&mut self, ui: &Sonic) {
@@ -953,7 +953,7 @@ impl State {
 
     fn save_tracks_to_playlist(&mut self, ui: &Sonic, list: usize, tracks: &[Entry]) {
         let Some(playlist) = self.data.playlists.get_mut(list) else {
-            ui.set_status("Select a playlist first.".into());
+            ui.set_notice("Select a playlist first.".into());
             return;
         };
         if tracks.is_empty() {
@@ -966,7 +966,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|id| *id != plex.server_id)
             {
-                ui.set_status("That playlist belongs to a different Plex server.".into());
+                ui.set_notice("That playlist belongs to a different Plex server.".into());
                 return;
             }
             playlist.server_id = Some(plex.server_id.clone());
@@ -982,7 +982,7 @@ impl State {
             .cloned()
             .collect::<Vec<_>>();
         if added.is_empty() {
-            ui.set_status("Already in this playlist.".into());
+            ui.set_notice("Already in this playlist.".into());
             return;
         }
         playlist.items.extend(added);
@@ -1080,7 +1080,7 @@ impl State {
                     self.present_queued_track(ui);
                 }
                 self.publish_queue(ui);
-                ui.set_status("Added to queue".into());
+                ui.set_notice("Added to queue".into());
             }
             2 => {
                 fastrand::shuffle(&mut tracks);
@@ -1262,7 +1262,7 @@ impl State {
             return;
         };
         if track.local_path.is_none() && self.plex.is_none() {
-            ui.set_playback_error("Connect to Plex to play this track.".into());
+            ui.set_playback_error("Connect to Plex to play this song.".into());
             return;
         }
         self.scrobble(tx);
@@ -1277,7 +1277,7 @@ impl State {
             return;
         };
         if selected.local_path.is_none() && self.plex.is_none() {
-            ui.set_playback_error("Connect to Plex to play this track.".into());
+            ui.set_playback_error("Connect to Plex to play this song.".into());
             return;
         }
         self.scrobble(tx);
@@ -1353,7 +1353,7 @@ impl State {
             self.start(ui, tx, index);
         } else if finished {
             self.queue_ended = true;
-            ui.set_status("End of queue".into());
+            ui.set_notice("End of queue".into());
         }
     }
 
@@ -1446,7 +1446,7 @@ impl State {
         ui.set_position(0.0);
         ui.set_total("0:00".into());
         ui.set_elapsed("0:00".into());
-        ui.set_status("Queue cleared".into());
+        ui.set_notice("Queue cleared".into());
         self.publish_queue(ui);
     }
 
@@ -1595,7 +1595,7 @@ impl State {
         };
         let plex = self.plex.clone();
         if track.local_path.is_none() && plex.is_none() {
-            ui.set_playback_error("Connect to Plex to play this track.".into());
+            ui.set_playback_error("Connect to Plex to play this song.".into());
             return;
         }
         // Moving on within the same album keeps its cover (no blank-and-reload).
@@ -1641,7 +1641,7 @@ impl State {
         ui.set_elapsed("0:00".into());
         ui.set_total(clock(track.duration / 1000).into());
         if handoff.is_none() {
-            ui.set_status("Loading track…".into());
+            // (The player shows its own loading state.)
         }
         let cancel = self.cancel_audio.clone();
         let generation = self.generation;
@@ -1792,7 +1792,7 @@ impl State {
                         ui.set_connection_status("Connection refreshed.".into());
                     }
                     Err(error) => ui.set_connection_status(
-                        format!("Could not refresh connection: {error}").into(),
+                        format!("Couldn't refresh the connection: {error}").into(),
                     ),
                 }
             }
@@ -1854,7 +1854,7 @@ impl State {
                         self.loaded_tracks.insert(key, tracks.clone());
                         self.use_tracks(ui, tx, tracks, action, target);
                     }
-                    Err(error) => ui.set_status(format!("Tracks: {error}").into()),
+                    Err(error) => ui.set_notice(format!("Tracks: {error}").into()),
                 }
             }
             Event::Tracks(generation, key, result) if generation == self.cache_generation => {
@@ -1874,7 +1874,7 @@ impl State {
                             self.present_tracks(ui, tracks);
                         }
                     }
-                    Err(error) if selected => ui.set_status(format!("Tracks: {error}").into()),
+                    Err(error) if selected => ui.set_notice(format!("Tracks: {error}").into()),
                     Err(_) => {}
                 }
             }
@@ -2071,7 +2071,7 @@ impl State {
                             self.missing_skips = 0;
                             ui.set_playback_error("These songs aren't on Plex anymore.".into());
                         } else {
-                            ui.set_status("That song isn't on Plex anymore; skipped it.".into());
+                            ui.set_notice("That song isn't on Plex anymore; skipped it.".into());
                             self.start(ui, tx, next % self.queue.len());
                         }
                     }
@@ -2128,7 +2128,7 @@ impl State {
             self.started_at = None;
             self.start(ui, tx, self.current);
             self.stall_restarts = restarts;
-            ui.set_status("Reconnecting…".into());
+            ui.set_notice("Reconnecting…".into());
         }
         if playing && self.last_ping.elapsed() > Duration::from_secs(30) {
             self.last_ping = Instant::now();
@@ -2510,11 +2510,6 @@ impl State {
         }
         ui.set_duration(track.duration as f32 / 1000.0);
         ui.set_total(clock(track.duration / 1000).into());
-        ui.set_status(if track.local_path.is_some() {
-            "Playing local file".into()
-        } else {
-            "Playing from Plex".into()
-        });
         ui.set_playing(true);
         if std::mem::take(&mut self.pause_after_start) {
             if let Some(player) = &self.player {
@@ -2605,12 +2600,59 @@ fn jam_name(name: &str) -> String {
 }
 
 /// A jam picture (base64 JPEG) as an image; empty when there's none.
+/// A playlist's own cover as an image, decoded once: the Playlists page is
+/// rebuilt often (each album cover that loads may complete a mosaic).
+fn custom_cover(bytes: &[u8]) -> Option<Image> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static DECODED: std::cell::RefCell<HashMap<u64, Option<Image>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(image) = DECODED.with(|cache| cache.borrow().get(&key).cloned()) {
+        return image;
+    }
+    let image = decode_cover(bytes).map(Image::from_rgba8);
+    DECODED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    });
+    image
+}
+
+/// A jam picture as an image. Decoded once per picture: the member list is
+/// rebuilt on every jam change, on the UI thread.
 fn avatar_image(avatar: &str) -> Image {
-    jam::avatar_pixels(avatar)
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static DECODED: std::cell::RefCell<HashMap<u64, Image>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if avatar.is_empty() {
+        return Image::default();
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    avatar.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(image) = DECODED.with(|cache| cache.borrow().get(&key).cloned()) {
+        return image;
+    }
+    let image = jam::avatar_pixels(avatar)
         .map(|pixels| {
             Image::from_rgba8(SharedPixelBuffer::clone_from_slice(pixels.as_raw(), pixels.width(), pixels.height()))
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    DECODED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    });
+    image
 }
 
 /// Where track loudness is saved between runs (next to the library data).
@@ -3381,7 +3423,7 @@ fn main() -> Result<()> {
     let (data, can_save) = match library::load() {
         Ok(data) => (data, true),
         Err(error) => {
-            ui.set_status(format!("Could not read saved data: {error}").into());
+            ui.set_playback_error(format!("Couldn't read your saved data: {error}").into());
             (LibraryData::default(), false)
         }
     };
@@ -3843,7 +3885,7 @@ fn main() -> Result<()> {
         let seen = log.with_extension("seen");
         let reported: u64 = std::fs::read_to_string(&seen).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
         if size > reported {
-            ui.set_status(format!("Sonic closed unexpectedly last time. Details: {}", log.display()).into());
+            ui.set_playback_error(format!("Sonic closed unexpectedly last time. Details: {}", log.display()).into());
             let _ = std::fs::write(&seen, size.to_string());
         }
     }
@@ -4193,7 +4235,7 @@ fn main() -> Result<()> {
                         state.stop_playback(&ui);
                         state.current = row - 1;
                         state.queue_ended = true;
-                        ui.set_status("End of queue".into());
+                        ui.set_notice("End of queue".into());
                     }
                 } else if row < state.current {
                     state.current -= 1;
@@ -4458,7 +4500,7 @@ fn main() -> Result<()> {
                     .as_ref()
                     .is_some_and(|plex| plex.server_id == *id)
             {
-                ui.set_status("Connect to this playlist’s Plex server first.".into());
+                ui.set_notice("Connect to this playlist's Plex server first.".into());
                 return;
             }
             let entries = playlist.items.clone();
@@ -4508,7 +4550,7 @@ fn main() -> Result<()> {
                 state.refresh_theme(&ui);
                 state.save(&ui, "Theme saved");
             } else {
-                ui.set_status("Enter a color such as #204070.".into());
+                ui.set_notice("Enter a color such as #204070.".into());
             }
         }
     });
@@ -4602,7 +4644,7 @@ fn main() -> Result<()> {
             ui.set_status(match forget {
                 Ok(()) => "Connect Plex to browse your music.".into(),
                 Err(err) => format!(
-                    "Signed out for this session. Could not remove the saved Plex login: {err}"
+                    "Signed out for this session. Couldn't remove the saved Plex login: {err}"
                 )
                 .into(),
             });
@@ -4623,7 +4665,7 @@ fn main() -> Result<()> {
                 let mut chosen = plex.chosen_sections(&state.data.preferences.plex_libraries);
                 if let Some(at) = chosen.iter().position(|k| *k == key) {
                     if chosen.len() == 1 {
-                        ui.set_status("Keep at least one music library selected.".into());
+                        ui.set_notice("Keep at least one music library selected.".into());
                         return;
                     }
                     chosen.remove(at);
@@ -4778,9 +4820,9 @@ fn main() -> Result<()> {
             ui.set_lastfm_connected(false);
             ui.set_lastfm_pending(false);
             ui.set_lastfm_status(match forget {
-                Ok(()) => "Disconnected".into(),
+                Ok(()) => "Not connected".into(),
                 Err(error) => format!(
-                    "Disconnected for this session. Could not clear the saved login: {error}"
+                    "Not connected for this session. Couldn't clear the saved login: {error}"
                 )
                 .into(),
             });
@@ -4902,7 +4944,7 @@ fn main() -> Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             let Ok(mut state) = state.try_borrow_mut() else { return };
             let server_changed = state.data.preferences.jam_server != ui.get_jam_server().trim();
-            state.save(&ui, "Saved listen along settings.");
+            state.save(&ui, "Saved your listen together settings.");
             if server_changed {
                 // Reconnect through the new address, forgetting the old jam.
                 state.end_jam(&ui);
@@ -5049,8 +5091,19 @@ fn main() -> Result<()> {
     let mut tray: Option<desktop::Tray> = None;
     #[cfg(windows)]
     let mut window_icons_set = false;
+    let mut notice_shown: (slint::SharedString, Instant) = (Default::default(), Instant::now());
     timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
         let Some(ui) = weak.upgrade() else { return };
+        // Notices go away on their own: 3 s, or a little longer for long ones.
+        let notice = ui.get_notice();
+        if notice != notice_shown.0 {
+            notice_shown = (notice.clone(), Instant::now());
+        } else if !notice.is_empty()
+            && notice_shown.1.elapsed() > Duration::from_millis(2500 + 40 * notice.chars().count() as u64)
+        {
+            ui.set_notice("".into());
+            notice_shown.0 = Default::default();
+        }
         #[cfg(windows)]
         {
             if tray.is_none() {
@@ -5068,7 +5121,7 @@ fn main() -> Result<()> {
         if now.duration_since(state.last_save) >= Duration::from_secs(2) {
             state.last_save = now;
             if let Err(error) = state.flush_session(&ui, false) {
-                ui.set_status(format!("Could not save the session: {error}").into());
+                ui.set_notice(format!("Couldn't save where you are: {error}").into());
             }
         }
         let delta = now - state.last_tick;

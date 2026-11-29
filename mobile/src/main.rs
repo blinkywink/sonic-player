@@ -108,7 +108,7 @@ enum Event {
     Audio(u64, Result<(Decoder<BufReader<Box<dyn AudioInput>>>, Option<plex::Loudness>)>),
     Lyrics(String, Option<Vec<lyrics::Line>>),
     /// Full-size cover (encoded) for the lock screen, by album key.
-    NowArt(String, Vec<u8>),
+    NowArt(String, Option<Vec<u8>>),
     /// An album's tracks to add to the queue (fetched because they weren't saved).
     Enqueue(Result<Vec<Entry>>),
     /// Album tracks loaded in bulk (replacing the saved ones after a refresh).
@@ -261,12 +261,35 @@ fn jam_name(name: &str) -> String {
 }
 
 /// A jam picture (base64 JPEG) as an image; empty when there's none.
+/// A jam picture as an image. Decoded once per picture: the member list is
+/// rebuilt on every jam change, on the UI thread.
 fn avatar_image(avatar: &str) -> Image {
-    jam::avatar_pixels(avatar)
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static DECODED: std::cell::RefCell<HashMap<u64, Image>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if avatar.is_empty() {
+        return Image::default();
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    avatar.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(image) = DECODED.with(|cache| cache.borrow().get(&key).cloned()) {
+        return image;
+    }
+    let image = jam::avatar_pixels(avatar)
         .map(|pixels| {
             Image::from_rgba8(SharedPixelBuffer::clone_from_slice(pixels.as_raw(), pixels.width(), pixels.height()))
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    DECODED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    });
+    image
 }
 
 fn now_seconds() -> u64 {
@@ -352,8 +375,10 @@ struct App {
     /// Last keep-alive ping to the server while playing.
     last_ping: Instant,
     last_session_save: Instant,
-    /// Where to start the next song that opens (a restored session).
-    start_at: Option<f32>,
+    /// Where to start a song when it next opens (a restored session, the spot it
+    /// was paused at in the background, a jam): its key and the seconds. Only that
+    /// song uses it; another song you pick starts from the top.
+    start_at: Option<(String, f32)>,
     /// Paused by an interruption (a call), to resume afterwards.
     interrupted: bool,
     /// The song restored from last time, preloaded once Plex connects.
@@ -560,7 +585,7 @@ impl App {
             if self.current != state.current || idle {
                 self.jam_failed = None;
                 self.current = state.current;
-                self.start_at = Some(position);
+                self.start_at = Some((key.clone(), position));
                 self.start_at_clock = Some(Instant::now());
                 self.start_current(ui);
                 self.playing = state.playing;
@@ -876,6 +901,17 @@ impl App {
 
     /// Updates the lock screen / Control Center info (position, play state, artwork).
     fn publish_system(&self) {
+        // Before the song has opened, the spot it will start at.
+        let elapsed = match &self.sink {
+            Some(sink) => sink.get_pos().as_secs_f64(),
+            None => self.start_at.as_ref().map_or(f64::from(self.last_position), |(_, at)| f64::from(*at)),
+        };
+        self.publish_system_at(elapsed);
+    }
+
+    /// The lock screen info with a known position (a seek hasn't reached the sink
+    /// yet when it's published).
+    fn publish_system_at(&self, elapsed: f64) {
         let Some(track) = self.queue.get(self.current) else {
             ios::now_playing(None);
             return;
@@ -885,7 +921,7 @@ impl App {
             artist: track.artist().to_owned(),
             album: track.parent_title.clone(),
             duration: track.duration as f64 / 1000.0,
-            elapsed: self.sink.as_ref().map(|s| s.get_pos().as_secs_f64()).unwrap_or(0.0),
+            elapsed,
             playing: self.playing,
             art_key: track.parent_rating_key.clone(),
         }));
@@ -907,9 +943,8 @@ impl App {
         self.now_art_pending.clone_from(&key);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            if let Some(bytes) = plex_cover_bytes(&plex, &thumb, NOW_ART_SIZE) {
-                let _ = tx.send(Event::NowArt(key, bytes));
-            }
+            // Sent even when it failed, so the album can be tried again later.
+            let _ = tx.send(Event::NowArt(key, plex_cover_bytes(&plex, &thumb, NOW_ART_SIZE)));
         });
     }
 
@@ -985,7 +1020,10 @@ impl App {
         if let Some(album) = self.albums.iter().find(|a| a.rating_key == track.parent_rating_key).cloned() {
             self.fetch_art(&album);
         }
-        self.resume_at = self.start_at.take();
+        self.resume_at = self.start_at.take().filter(|(key, _)| *key == track.rating_key).map(|(_, at)| at);
+        if self.resume_at.is_none() {
+            self.start_at_clock = None;
+        }
         self.loading = true;
         self.last_moved = Instant::now();
         self.warm_ahead();
@@ -1150,22 +1188,51 @@ impl App {
                 let position = sink.get_pos().as_secs_f32();
                 self.save_session(position);
             }
-            None if !self.queue.is_empty() => return self.start_current(ui),
+            // Still opening: just change whether it plays once it's ready.
+            None if self.loading => self.playing = !self.playing,
+            None if !self.queue.is_empty() => return self.resume(ui),
             None => {}
         }
         ui.set_playing(self.playing);
         self.publish_system();
     }
 
+    /// Plays the current song again after the output was let go (in the
+    /// background, a call): from its saved spot, without counting as a new play
+    /// for Last.fm. With no saved spot, it starts over.
+    fn resume(&mut self, ui: &MobileApp) {
+        let key = self.queue.get(self.current).map(|track| track.rating_key.clone());
+        match self.start_at.take() {
+            Some((saved, at)) if Some(&saved) == key.as_ref() => {
+                self.playing = true;
+                self.reopen_current();
+                self.resume_at = Some(at);
+                ui.set_playing(true);
+                self.publish_system_at(f64::from(at));
+            }
+            _ => self.start_current(ui),
+        }
+    }
+
     fn seek(&mut self, seconds: f32) {
+        let seconds = seconds.max(0.0);
         if let Some(sink) = self.sink.clone() {
             // A seek past what's downloaded waits for the stream, so it runs off
             // the UI thread; the app stays responsive meanwhile.
             thread::spawn(move || {
-                let _ = sink.try_seek(Duration::from_secs_f32(seconds.max(0.0)));
+                if let Ok(at) = Duration::try_from_secs_f32(seconds) {
+                    let _ = sink.try_seek(at);
+                }
             });
+        } else if self.loading {
+            // Still opening: start there when it's ready.
+            self.resume_at = Some(seconds);
+        } else if let Some(track) = self.queue.get(self.current) {
+            // Not opened yet (a restored session): play will start here.
+            self.start_at = Some((track.rating_key.clone(), seconds));
         }
-        self.publish_system();
+        self.last_position = seconds;
+        self.publish_system_at(f64::from(seconds));
     }
 
     fn remote(&mut self, ui: &MobileApp, command: Remote) {
@@ -1195,6 +1262,9 @@ impl App {
                 if self.sink.is_some() {
                     self.restart_output(play);
                     ui.set_playing(self.playing);
+                } else if play && !self.loading && !self.queue.is_empty() {
+                    // The output was let go while the call had Sonic in the background.
+                    self.resume(ui);
                 }
             }
             Remote::Unplugged => {
@@ -1240,8 +1310,8 @@ impl App {
         }
         self.save_session(self.last_position);
         if let Some(sink) = self.sink.take() {
-            if !self.queue.is_empty() {
-                self.start_at = Some(self.last_position);
+            if let Some(track) = self.queue.get(self.current) {
+                self.start_at = Some((track.rating_key.clone(), self.last_position));
             }
             sink.stop();
         }
@@ -1261,13 +1331,22 @@ impl App {
             }
             self.current += 1;
         } else {
-            // Restart the song if it's a few seconds in, like most players.
-            let position = self.sink.as_ref().map(|s| s.get_pos().as_secs_f32()).unwrap_or(0.0);
-            if position < 3.0 && self.current > 0 {
-                self.current -= 1;
-            } else {
+            // Like the desktop app: past halfway, start this song over; otherwise
+            // go to the song before it.
+            let position = self.sink.as_ref().map_or(self.last_position, |s| s.get_pos().as_secs_f32());
+            let length = self.queue.get(self.current).map_or(0.0, |t| t.duration as f32 / 1000.0);
+            if (length > 0.0 && position >= length / 2.0) || self.current == 0 {
                 // Starting the same song over: share it with the jam.
                 self.jam_dirty = true;
+                if self.sink.is_some() {
+                    self.seek(0.0);
+                    ui.set_position(0.0);
+                    return;
+                }
+                // Not opened yet: from the top, not from a saved spot.
+                self.start_at = None;
+            } else {
+                self.current -= 1;
             }
         }
         self.start_current(ui);
@@ -1398,7 +1477,7 @@ impl App {
             }
             Event::NoPlex => {
                 ui.set_connecting(false);
-                ui.set_status("Sign in with Plex below to see your music.".into());
+                ui.set_status("Not signed in. Sign in with Plex in Settings to see your music.".into());
                 #[cfg(not(target_os = "ios"))]
                 {
                     // Desktop test runs fall back to the local music folder.
@@ -1430,7 +1509,7 @@ impl App {
                             self.publish_tracks(ui);
                         }
                     }
-                    Err(error) => ui.set_status(format!("Couldn't load songs: {error}").into()),
+                    Err(error) => ui.set_toast(format!("Couldn't load the songs: {error}").into()),
                 }
             }
             Event::Art(key, art) => {
@@ -1459,7 +1538,7 @@ impl App {
                                 self.stream = Some(stream);
                             }
                             Err(error) => {
-                                ui.set_status(format!("Audio: {error}").into());
+                                ui.set_toast(format!("Couldn't start the sound: {error}").into());
                                 return;
                             }
                         }
@@ -1476,18 +1555,22 @@ impl App {
                         let level = loudness.map_or(1.0, |l| l.gain(album));
                         ui.set_leveling_note(plex::leveling_note(loudness, album).into());
                         sink.append(eq::Equalizer::new(decoder, self.equalizer.clone()).with_level(level));
-                        if let Some(at) = self.resume_at.take() {
+                        let resume_at = self.resume_at.take();
+                        if let Some(at) = resume_at
+                            && let Ok(at) = Duration::try_from_secs_f32(at.max(0.0))
+                        {
                             let resumed = sink.clone();
                             thread::spawn(move || {
-                                let _ = resumed.try_seek(Duration::from_secs_f32(at));
+                                let _ = resumed.try_seek(at);
                             });
                         }
                         if !self.playing {
                             sink.pause();
                         }
                         self.sink = Some(sink);
-                        // The song really starts now; restart the lock screen clock.
-                        self.publish_system();
+                        // The song really starts now; restart the lock screen clock
+                        // (at the resume spot: the seek hasn't happened yet).
+                        self.publish_system_at(f64::from(resume_at.unwrap_or(0.0)));
                     }
                 }
                 // In a jam, this phone failing isn't a reason for everyone to
@@ -1512,7 +1595,7 @@ impl App {
                 Err(error) => {
                     self.loading = false;
                     self.start_at_clock = None;
-                    ui.set_status(format!("Couldn't play: {error}").into());
+                    ui.set_toast(format!("Couldn't play this song: {error}").into());
                     self.playing = false;
                     ui.set_playing(false);
                 }
@@ -1578,8 +1661,10 @@ impl App {
                 if self.now_art_pending == key {
                     self.now_art_pending.clear();
                 }
-                ios::set_artwork(&key, &bytes);
-                self.publish_system();
+                if let Some(bytes) = bytes {
+                    ios::set_artwork(&key, &bytes);
+                    self.publish_system();
+                }
             }
             Event::Lyrics(key, lines) if lines.is_some() => {
                 self.lyrics_pending.remove(&key);
@@ -1975,7 +2060,7 @@ fn main() -> Result<()> {
             app.queue = session.queue;
             app.queue_edited = session.edited;
             app.current = session.current;
-            app.start_at = Some(session.position);
+            app.start_at = Some((app.queue[app.current].rating_key.clone(), session.position));
             app.playing = false;
             app.publish_now_playing(&ui);
             app.publish_queue(&ui);
@@ -1985,6 +2070,8 @@ fn main() -> Result<()> {
                 app.fetch_art(&album);
             }
             app.restored = Some(track);
+            // Lyrics are ready on the player before you press play.
+            app.fetch_lyrics(&ui);
         }
         // Sonic crashed last time: say so (the details are in crash.log).
         if let Some(log) = cache_path("crash.log") {
@@ -2035,14 +2122,34 @@ fn main() -> Result<()> {
         app.play_from(&ui, tracks, index.max(0) as usize);
     });
     on!(on_play_queue, |app, ui, row| {
-        app.current += row.max(0) as usize;
+        let index = app.current + row.max(0) as usize;
+        if index >= app.queue.len() {
+            return;
+        }
+        // The playing song itself: play/pause rather than start it over.
+        if index == app.current && (app.sink.is_some() || app.loading) {
+            app.toggle(&ui);
+            return;
+        }
+        app.current = index;
         app.start_current(&ui);
     });
     on!(on_remove_queue, |app, ui, row| {
         let index = app.current + row.max(0) as usize;
         if index != app.current && index < app.queue.len() {
-            app.queue.remove(index);
+            let removed = app.queue.remove(index);
             app.queue_edited = true;
+            // It was already lined up to play next: line up the new next song.
+            if let Some((key, queued)) = app.next.clone()
+                && key == removed.rating_key
+            {
+                if queued {
+                    let playing = app.playing;
+                    app.restart_output(playing);
+                } else {
+                    app.next = None;
+                }
+            }
             app.publish_queue(&ui);
         }
     });
@@ -2081,10 +2188,24 @@ fn main() -> Result<()> {
         app.albums.clear();
         app.tracks.clear();
         app.queue.clear();
-        for name in ["albums.json", "tracks.json", "loudness.json"] {
+        app.current = 0;
+        app.start_at = None;
+        app.restored = None;
+        app.next = None;
+        app.art.clear();
+        app.art_order.clear();
+        // Another account's songs have other numbers: don't bring this queue or
+        // these covers back for it.
+        for name in ["albums.json", "tracks.json", "loudness.json", "library-stamp"] {
             if let Some(path) = cache_path(name) {
                 let _ = std::fs::remove_file(path);
             }
+        }
+        if let Some(path) = data_path("session.json") {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(covers) = cache_path("covers") {
+            let _ = std::fs::remove_dir_all(covers);
         }
         app.publish_albums(&ui);
         app.publish_libraries(&ui);
@@ -2099,6 +2220,7 @@ fn main() -> Result<()> {
         let mut chosen = plex.chosen_sections(&app.settings.libraries);
         if let Some(at) = chosen.iter().position(|k| *k == key) {
             if chosen.len() == 1 {
+                ui.set_toast("Keep at least one music library selected".into());
                 return;
             }
             chosen.remove(at);

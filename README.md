@@ -20,7 +20,7 @@ Download `sonicplayer-windows-x64.zip` from the [latest release](https://github.
 
 - **Plex:** Open **Settings → Library → Sign in with Plex**, approve Sonic in your browser, then return to the app. If your server has several music libraries, choose which ones to show under the Plex account.
 - **Local music:** Enable local files in **Settings → Library**, put music in the `SonicMusic` folder, and refresh. You can also pass audio file paths when launching Sonic.
-- **Discord and Last.fm:** Both are under **Settings → Tracking**. Discord uses an Application ID and an optional image asset key. Last.fm uses an API key and secret, followed by browser approval.
+- **Discord and Last.fm:** Both are under **Settings → Sharing**. Discord uses an Application ID and an optional image asset key. Last.fm uses an API key and secret, followed by browser approval.
 
 On Windows, the Sonic tray menu has **Open Sonic**, **Run at startup**, and **Quit**. Closing the window keeps the player in the tray.
 

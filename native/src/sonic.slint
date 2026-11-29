@@ -614,7 +614,7 @@ export component Sonic inherits Window {
     in-out property <string> discord-image;
     in property <string> discord-status;
     callback discord-test;
-    in property <string> lastfm-status: "Disconnected";
+    in property <string> lastfm-status: "Not connected";
     in property <bool> lastfm-pending;
     in property <bool> lastfm-connected;
     callback connect-lastfm(string, string);
@@ -746,6 +746,9 @@ export component Sonic inherits Window {
     in property <string> album-artist;
     in property <bool> track-loading;
     in-out property <string> playback-error;
+    // A short confirmation (Added to queue, Saved…) shown above the player bar for
+    // a few seconds; the app clears it.
+    in-out property <string> notice;
     in property <string> track-key;
     in property <string> track-title: "—";
     in property <string> track-artist: "No track";
@@ -804,7 +807,7 @@ export component Sonic inherits Window {
                     spacing: 6px;
                     property <length> size: (self.width - 18px) / 4;
                     height: self.size;
-                    IconButton { width: parent.size; label: "Home"; icon: @image-url("icons/home.svg"); selected: root.page == 0; clicked => { root.page = 0; } }
+                    IconButton { width: parent.size; label: "Music"; icon: @image-url("icons/home.svg"); selected: root.page == 0; clicked => { root.page = 0; } }
                     IconButton { width: parent.size; label: "Queue"; icon: @image-url("icons/queue.svg"); selected: root.page == 2; clicked => { root.page = 2; } }
                     IconButton { width: parent.size; label: "Playlists"; icon: @image-url("icons/playlists.svg"); selected: root.page == 3; clicked => { root.page = 3; } }
                     IconButton { width: parent.size; label: "Settings"; icon: @image-url("icons/settings.svg"); selected: root.page == 4; clicked => { root.page = 4; } }
@@ -989,11 +992,11 @@ export component Sonic inherits Window {
                             VerticalLayout {
                                 padding: 20px;
                                 spacing: 8px;
-                                Label { text: "No music source connected"; height: 22px; font-size: 18px; font-weight: 600; }
-                                Text { text: "Go to Settings to connect Plex or turn on local files to browse and play music here."; wrap: word-wrap; color: Palette.text; font-size: 13px; }
+                                Label { text: root.connecting ? "Connecting to Plex…" : "No music source connected"; height: 22px; font-size: 18px; font-weight: 600; }
+                                Text { text: root.connecting ? "Your albums will show up here in a moment." : "Go to Settings to connect Plex or turn on local files to browse and play music here."; wrap: word-wrap; color: Palette.text; font-size: 13px; }
                             }
                         }
-                        Action { width: 121px; height: 38px; label: "Open Settings"; active: true; clicked => { root.page = 4; } }
+                        if !root.connecting: Action { width: 121px; height: 38px; label: "Open Settings"; active: true; clicked => { root.page = 4; } }
                     }
                 }
             if root.page == 0 && (root.connected || root.local-enabled): VerticalLayout {
@@ -1014,7 +1017,7 @@ export component Sonic inherits Window {
                             edited(text) => { root.searching = text != ""; grid.content-y = 0px; root.search(text); }
                         }
                         if root.local-count > 0: ComboBox { field-color: Palette.surface; width: 104px; model: ["All music", "Local files"]; selected => { root.filter-local(self.current-index == 1); } }
-                        Rectangle { width: 100px; Action { width: 100px; height: 28px; font-size: 13px; label: "Refresh library"; clicked => { root.refresh-library(); } } }
+                        Rectangle { width: 100px; Action { width: 100px; height: 28px; font-size: 13px; label: root.connecting ? "Refreshing…" : "Refresh library"; clicked => { if !root.connecting { root.refresh-library(); } } } }
                     }
                     sort-controls := HorizontalLayout {
                         x: library-controls.stacked ? 0px : parent.width - self.width;
@@ -1293,7 +1296,7 @@ export component Sonic inherits Window {
                                 alignment: center;
                                 Action {
                                     width: 104px; height: 34px; font-size: 13px; active: !root.jam-joined;
-                                    label: root.jam-joined ? "Leave" : root.jam-members.length > 0 ? "Join" : "Start jam";
+                                    label: root.jam-joined ? "Leave" : root.jam-members.length > 0 ? "Join" : "Start";
                                     clicked => { root.jam-toggle(); }
                                 }
                             }
@@ -1637,7 +1640,7 @@ export component Sonic inherits Window {
                     spacing: 24px;
                     HorizontalLayout {
                         spacing: 8px; alignment: start;
-                        for name[index] in ["Playback", "Appearance", "Library", "Tracking"]: Action {
+                        for name[index] in ["Playback", "Appearance", "Library", "Sharing"]: Action {
                             width: index == 1 ? 114px : index == 2 ? 81px : 94px;
                             label: name;
                             muted-label: true;
@@ -1664,12 +1667,12 @@ export component Sonic inherits Window {
                         Text { text: "System default follows Windows, so Sonic switches when you connect headphones or a speaker."; wrap: word-wrap; color: Palette.muted; font-size: 12px; }
                     }
                     if root.settings-tab == 0: SettingsCard {
-                        Label { text: "Parametric EQ & normalization"; font-weight: 700; font-size: 16px; height: 23px; }
+                        Label { text: "Sound & lyrics"; font-weight: 700; font-size: 16px; height: 23px; }
                         HorizontalLayout {
                             spacing: 10px; alignment: start;
                             Rectangle {
                                 width: 22px; height: 22px;
-                                accessible-role: checkbox; accessible-label: "Loudness normalizer";
+                                accessible-role: checkbox; accessible-label: "Volume leveling";
                                 accessible-action-default => { root.toggle-normalizer(); }
                                 Rectangle {
                                     width: 17px; height: 17px; border-width: 1px; border-color: Palette.muted;
@@ -1678,7 +1681,7 @@ export component Sonic inherits Window {
                                 }
                                 TouchArea { mouse-cursor: pointer; clicked => { root.toggle-normalizer(); } }
                             }
-                            Label { text: "Loudness normalizer"; height: 22px; }
+                            Label { text: "Volume leveling"; height: 22px; }
                         }
                         HorizontalLayout { padding-left: 28px; Text { text: "Uses your Plex server's loudness analysis (or ReplayGain tags) before each song starts: albums play at one level, as mastered, and songs are evened out on shuffle or mixed queues."; wrap: word-wrap; color: Palette.muted; font-size: 12px; vertical-stretch: 0; horizontal-stretch: 1; } }
                         if root.normalizer-enabled && root.leveling-note != "": HorizontalLayout { padding-left: 28px; Text { text: root.leveling-note; wrap: word-wrap; color: Palette.text; font-size: 12px; vertical-stretch: 0; horizontal-stretch: 1; } }
@@ -1858,7 +1861,7 @@ export component Sonic inherits Window {
                     }
                     if root.settings-tab == 2: SettingsCard {
                         Label { text: "Local files"; font-size: 16px; font-weight: 700; height: 23px; }
-                        Text { text: "Play MP3, M4A, FLAC, OGG and WAV files from folders on your computer. Without any folders chosen, Sonic uses SonicMusic in your Music folder."; wrap: word-wrap; color: Palette.muted; font-size: 13px; height: 40px; }
+                        Text { text: "Play MP3, M4A, FLAC, OGG and WAV files from folders on your computer. Without any folders chosen, Sonic uses SonicMusic in your Music folder."; wrap: word-wrap; color: Palette.muted; font-size: 13px; vertical-stretch: 0; }
                         if !root.local-enabled: Action { width: 153px; label: "Enable local files"; clicked => { root.start-local(); } }
                         if root.local-enabled: VerticalLayout {
                             spacing: 6px;
@@ -1930,7 +1933,7 @@ export component Sonic inherits Window {
                             Label { text: "On other networks"; width: 140px; color: Palette.muted; font-size: 13px; }
                             ComboBox { width: 130px; model: ["128 kbps", "256 kbps", "320 kbps", "Lossless"]; current-index <=> root.streaming-remote; }
                         }
-                        if root.connected: Label { text: "Streaming: Direct — " + root.streaming-endpoint; font-size: 12px; color: Palette.muted; height: 20px; }
+                        if root.connected: Label { text: "Server: " + root.streaming-endpoint; font-size: 12px; color: Palette.muted; height: 20px; }
                         if root.connected: Label { text: "Connection: " + root.connection-type; font-size: 12px; color: Palette.muted; height: 20px; }
                         if root.connected: Action {
                             width: 218px;
@@ -1951,7 +1954,7 @@ export component Sonic inherits Window {
                     }
                     if root.settings-tab == 2: SettingsCard {
                         Label { text: "Cache"; font-size: 16px; font-weight: 700; height: 23px; }
-                        Text { text: "Clear API and image caches. Use if library or artwork is stale."; wrap: word-wrap; color: Palette.muted; }
+                        Text { text: "Clears saved album lists and covers. Use it if albums or covers look out of date."; wrap: word-wrap; color: Palette.muted; }
                         HorizontalLayout {
                             alignment: start; spacing: 12px;
                             Action { width: 105px; label: "Reset cache"; clicked => { root.reset-art(); } }
@@ -1959,7 +1962,7 @@ export component Sonic inherits Window {
                         }
                     }
                     if root.settings-tab == 3: SettingsCard {
-                        Label { text: "Listen along"; font-size: 16px; font-weight: 700; height: 23px; }
+                        Label { text: "Listen together"; font-size: 16px; font-weight: 700; height: 23px; }
                         Text { text: "Jam with anyone signed in to the same Plex account: one shared queue, play and pause, kept in sync. Start or join from the Queue page."; wrap: word-wrap; color: Palette.muted; font-size: 13px; }
                         HorizontalLayout {
                             spacing: 12px; alignment: start;
@@ -1976,8 +1979,8 @@ export component Sonic inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 12px; alignment: start;
-                            Label { text: "Away from home"; width: 110px; color: Palette.muted; font-size: 13px; }
-                            LineEdit { text <=> root.jam-server; width: 260px; height: 34px; placeholder-text: "jam server, e.g. jam.example.com"; }
+                            Label { text: "Jam server"; width: 110px; color: Palette.muted; font-size: 13px; }
+                            LineEdit { text <=> root.jam-server; width: 260px; height: 34px; placeholder-text: "Only needed away from home, e.g. jam.example.com"; }
                         }
                         HorizontalLayout { alignment: start; Action { width: 90px; label: "Save"; clicked => { root.jam-save-settings(); } } }
                     }
@@ -2001,18 +2004,18 @@ export component Sonic inherits Window {
                             Rectangle { horizontal-stretch: 1; }
                         }
                         Text { text: "Hover text on the image will show the album name."; wrap: word-wrap; font-size: 12px; color: Palette.muted; }
-                        if root.discord-status != "": Label { text: root.discord-status; height: 22px; color: Palette.muted; }
+                        if root.discord-status != "": Text { text: root.discord-status; wrap: word-wrap; color: Palette.muted; }
                     }
                     if root.settings-tab == 3: SettingsCard {
-                        Label { text: "Last.fm Scrobbling"; font-size: 16px; font-weight: 700; height: 23px; }
-                        Label { text: root.lastfm-status; font-size: 13px; font-weight: 600; height: 20px; }
+                        Label { text: "Last.fm scrobbling"; font-size: 16px; font-weight: 700; height: 23px; }
+                        Text { text: root.lastfm-status; font-size: 13px; font-weight: 600; wrap: word-wrap; }
                         if !root.lastfm-connected: VerticalLayout {
                             spacing: 6px;
-                            Text { text: "Enter your Last.fm API key and secret, then connect."; wrap: word-wrap; font-size: 13px; color: Palette.muted; }
-                            Label { text: "API Key"; font-size: 13px; height: 20px; }
+                            Text { text: "Enter your Last.fm API key and shared secret, then connect."; wrap: word-wrap; font-size: 13px; color: Palette.muted; }
+                            Label { text: "API key"; font-size: 13px; height: 20px; }
                             fm-key := LineEdit { placeholder-text: "Your Last.fm API key"; width: min(342px, parent.width); }
-                            Label { text: "API Secret"; font-size: 13px; height: 20px; }
-                            fm-secret := LineEdit { placeholder-text: "Your Last.fm API secret"; input-type: password; width: min(342px, parent.width); }
+                            Label { text: "Shared secret"; font-size: 13px; height: 20px; }
+                            fm-secret := LineEdit { placeholder-text: "Your Last.fm shared secret"; input-type: password; width: min(342px, parent.width); }
                             Action { height: 32px; label: "Connect to Last.fm"; active: true; clicked => { root.connect-lastfm(fm-key.text, fm-secret.text); fm-secret.text = ""; } }
                         }
                         if root.lastfm-pending: Action { label: "Finish Last.fm sign-in"; clicked => { root.approve-lastfm(); } }
@@ -2098,6 +2101,19 @@ export component Sonic inherits Window {
                 }
             }
         }
+    }
+    if root.notice != "" && root.playback-error == "": Rectangle {
+        width: min(notice-label.preferred-width + 40px, root.width * 0.9, 520px);
+        height: max(40px, notice-label.preferred-height + 20px);
+        x: (root.width - self.width) / 2; y: root.height - 80px - self.height;
+        background: Palette.surface; border-color: Palette.hairline; border-width: 1px; border-radius: 20px;
+        drop-shadow-color: #00000044; drop-shadow-blur: 20px; drop-shadow-offset-y: 6px;
+        notice-label := Text {
+            x: 20px; width: parent.width - 40px;
+            text: root.notice; color: Palette.text; font-size: 13px;
+            wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea { clicked => { root.notice = ""; } }
     }
     if root.playback-error != "": Rectangle {
         width: min(root.width * 0.9, 640px);

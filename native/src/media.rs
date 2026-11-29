@@ -13,8 +13,13 @@ pub struct Media {
     controls: Option<MediaControls>,
     attempted: bool,
     key: String,
-    /// Track whose cover has been handed to Windows (art arrives after the metadata).
-    art_key: String,
+    /// The cover last handed to Windows. Covers arrive after the song starts (and
+    /// a sharper copy after a smaller one), so whenever it changes it's sent again.
+    sent_art: Option<slint::Image>,
+    /// The cover file last written (a new name each time, so Windows doesn't show
+    /// a cached older one).
+    art_file: Option<std::path::PathBuf>,
+    art_files: u32,
     last: Option<MediaPlayback>,
 }
 
@@ -30,9 +35,14 @@ impl Media {
             return;
         };
         if let Some(track) = track {
-            let cover = (track.rating_key != self.art_key)
-                .then(|| cover_file(ui))
-                .flatten();
+            let art = ui.get_playing_art();
+            let wanted = self.sent_art.as_ref() != Some(&art);
+            let cover = if wanted && art.size().width > 0 {
+                self.art_files += 1;
+                cover_file(ui, self.art_files)
+            } else {
+                None
+            };
             if track.rating_key != self.key || cover.is_some() {
                 let url = cover
                     .as_ref()
@@ -45,14 +55,17 @@ impl Media {
                     cover_url: url.as_deref(),
                 };
                 if controls.set_metadata(metadata).is_ok() {
-                    if track.rating_key != self.key {
-                        // New track: its cover still has to be sent once it loads.
-                        self.art_key.clear();
-                    }
                     self.key.clone_from(&track.rating_key);
-                    if cover.is_some() {
-                        self.art_key.clone_from(&track.rating_key);
+                    if let Some(path) = cover {
+                        self.sent_art = Some(art);
+                        if let Some(old) = self.art_file.replace(path) {
+                            let _ = std::fs::remove_file(old);
+                        }
                     }
+                } else if let Some(path) = cover {
+                    // Don't write the file again every tick while Windows refuses.
+                    self.sent_art = Some(art);
+                    let _ = std::fs::remove_file(path);
                 }
             }
         }
@@ -72,21 +85,20 @@ impl Media {
     }
 }
 
-/// Writes the now-playing cover to a temp file for the system media flyout.
-fn cover_file(ui: &Sonic) -> Option<std::path::PathBuf> {
+/// Writes the now-playing cover to a temp file for the system media flyout (a
+/// JPEG: much quicker to write than a PNG, and this runs on the UI thread).
+fn cover_file(ui: &Sonic, number: u32) -> Option<std::path::PathBuf> {
     let art = ui.get_playing_art().to_rgba8()?;
     if art.width() == 0 || art.height() == 0 {
         return None;
     }
-    let path = std::env::temp_dir().join(format!("sonic-cover-{}.png", std::process::id()));
-    image::save_buffer(
-        &path,
-        art.as_bytes(),
-        art.width(),
-        art.height(),
-        image::ColorType::Rgba8,
-    )
-    .ok()?;
+    let rgba = image::RgbaImage::from_raw(art.width(), art.height(), art.as_bytes().to_vec())?;
+    let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+    let path = std::env::temp_dir().join(format!("sonic-cover-{}-{number}.jpg", std::process::id()));
+    let file = std::fs::File::create(&path).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 90)
+        .encode_image(&rgb)
+        .ok()?;
     Some(path)
 }
 

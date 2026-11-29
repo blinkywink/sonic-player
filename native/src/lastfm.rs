@@ -98,7 +98,7 @@ impl ClientKeys {
             self.http.get(endpoint).query(&params)
         }
         .send()
-        .map_err(|_| anyhow::anyhow!("Could not reach Last.fm"))?;
+        .map_err(|_| anyhow::anyhow!("Couldn't reach Last.fm"))?;
         let status = reply.status();
         let value: Value = reply
             .json()
