@@ -13,6 +13,7 @@ mod local;
 mod lyrics;
 mod media;
 mod plex;
+mod prebuffer;
 mod stream;
 mod update;
 
@@ -46,7 +47,8 @@ type Art = SharedPixelBuffer<Rgba8Pixel>;
 trait AudioInput: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> AudioInput for T {}
 struct Audio {
-    decoder: Decoder<std::io::BufReader<Box<dyn AudioInput>>>,
+    /// Decoded ahead on its own thread; see `prebuffer`.
+    decoder: prebuffer::Prebuffer,
     download: Option<stream::DownloadStatus>,
     /// Measured ahead of time, so leveling is right from the first note.
     loudness: Option<plex::Loudness>,
@@ -2403,16 +2405,30 @@ fn open_output(wanted: &str) -> Result<(OutputStream, Option<String>)> {
             .output_devices()
             .ok()
             .and_then(|mut devices| devices.find(|device| device.name().ok().as_deref() == Some(wanted)))
-        && let Ok(mut stream) = OutputStreamBuilder::from_device(device).and_then(|b| b.open_stream())
+        && let Ok(mut stream) = open_device(device)
     {
         stream.log_on_drop(false);
         return Ok((stream, Some(wanted.to_owned())));
     }
-    let name = host.default_output_device().and_then(|device| device.name().ok());
-    let mut stream =
-        OutputStreamBuilder::open_default_stream().context("Opening the default audio device")?;
+    let device = host.default_output_device().context("No audio output device")?;
+    let name = device.name().ok();
+    let mut stream = open_device(device).context("Opening the default audio device")?;
     stream.log_on_drop(false);
     Ok((stream, name))
+}
+
+/// Opens a device with a roomier buffer (about 40 ms) than the system's tiny
+/// default, so a moment of CPU contention doesn't run it dry and pop. Falls
+/// back to the default size if the device won't take it.
+fn open_device(device: rodio::cpal::Device) -> Result<OutputStream, rodio::StreamError> {
+    const FRAMES: u32 = 2048;
+    OutputStreamBuilder::from_device(device.clone())
+        .and_then(|builder| {
+            builder
+                .with_buffer_size(rodio::cpal::BufferSize::Fixed(FRAMES))
+                .open_stream()
+        })
+        .or_else(|_| OutputStreamBuilder::from_device(device).and_then(|b| b.open_stream()))
 }
 
 /// Watches the output devices and reports whenever the default or the list changes.
@@ -2455,7 +2471,7 @@ fn load_audio(plex: Option<Plex>, track: Entry, cancel: Arc<AtomicBool>) -> Resu
         decoder = decoder.with_byte_len(length);
     }
     Ok(Audio {
-        decoder: decoder.build().context("Decoding audio")?,
+        decoder: prebuffer::Prebuffer::new(decoder.build().context("Decoding audio")?),
         download,
         loudness,
     })
