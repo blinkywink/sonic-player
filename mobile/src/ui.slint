@@ -849,22 +849,6 @@ export component MobileApp inherits Window {
         }
     }
 
-    // ---- "Added to queue" confirmation ----
-    if root.toast != "": Rectangle {
-        x: (parent.width - self.width) / 2; width: min(parent.width - 48px, 320px);
-        height: max(38px, toast-text.preferred-height + 18px);
-        y: parent.height - root.content-bottom - self.height - 10px;
-        border-radius: 19px; background: Theme.raised; border-width: 1px; border-color: Theme.hairline;
-        drop-shadow-color: #00000066; drop-shadow-blur: 16px; drop-shadow-offset-y: 4px;
-        toast-text := Text {
-            x: 16px; width: parent.width - 32px; height: parent.height;
-            text: root.toast; font-size: 14px; font-weight: 600; color: Theme.text;
-            wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
-        }
-        TouchArea { clicked => { root.toast = ""; } }
-    }
-    Timer { interval: root.toast.character-count > 40 ? 4000ms : 1800ms; running: root.toast != ""; triggered => { root.toast = ""; } }
-
     // ---- Album menu (hold an album) ----
     if root.menu-key != "": Rectangle {
         background: #00000099;
@@ -999,6 +983,24 @@ export component MobileApp inherits Window {
             }
         }
     }
+
+    // ---- "Added to queue" confirmation (drawn above the full player too, so a
+    // message that arrives while it is open is seen) ----
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2; width: min(parent.width - 48px, 320px);
+        height: max(38px, toast-text.preferred-height + 18px);
+        // Over the full player it sits under the grabber, clear of the controls.
+        y: root.player-open ? root.top-inset + 52px : parent.height - root.content-bottom - self.height - 10px;
+        border-radius: 19px; background: Theme.raised; border-width: 1px; border-color: Theme.hairline;
+        drop-shadow-color: #00000066; drop-shadow-blur: 16px; drop-shadow-offset-y: 4px;
+        toast-text := Text {
+            x: 16px; width: parent.width - 32px; height: parent.height;
+            text: root.toast; font-size: 14px; font-weight: 600; color: Theme.text;
+            wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+        }
+        TouchArea { clicked => { root.toast = ""; } }
+    }
+    Timer { interval: root.toast.character-count > 40 ? 4000ms : 1800ms; running: root.toast != ""; triggered => { root.toast = ""; } }
 
     // Toggling this full-window element makes the renderer redraw every pixel.
     if root.repaint: Rectangle { x: 0; y: 0; width: root.width; height: root.height; background: #00000001; }
