@@ -162,6 +162,12 @@ pub struct NowPlaying {
     pub elapsed: f64,
     pub playing: bool,
     pub art_key: String,
+    /// The song's number on its album and how many songs the album has (0 when
+    /// unknown), and its place in the queue: cars and CarPlay show these.
+    pub track_number: u32,
+    pub track_count: u32,
+    pub queue_index: usize,
+    pub queue_count: usize,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -916,7 +922,15 @@ impl App {
             ios::now_playing(None);
             return;
         };
+        // The song's number on its album: Plex's, or its place in the album's list.
+        let album = self.tracks.get(&track.parent_rating_key);
+        let place = || album?.iter().position(|other| other.rating_key == track.rating_key);
+        let track_number = if track.index > 0 { track.index } else { place().map_or(0, |at| at as u32 + 1) };
         ios::now_playing(Some(&NowPlaying {
+            track_number,
+            track_count: album.map_or(0, |tracks| tracks.len() as u32),
+            queue_index: self.current,
+            queue_count: self.queue.len(),
             title: track.title.clone(),
             artist: track.artist().to_owned(),
             album: track.parent_title.clone(),

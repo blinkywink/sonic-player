@@ -22,6 +22,10 @@ unsafe extern "C" {
     static MPMediaItemPropertyAlbumTitle: &'static NSString;
     static MPMediaItemPropertyPlaybackDuration: &'static NSString;
     static MPMediaItemPropertyArtwork: &'static NSString;
+    static MPMediaItemPropertyAlbumTrackNumber: &'static NSString;
+    static MPMediaItemPropertyAlbumTrackCount: &'static NSString;
+    static MPNowPlayingInfoPropertyPlaybackQueueIndex: &'static NSString;
+    static MPNowPlayingInfoPropertyPlaybackQueueCount: &'static NSString;
     static MPNowPlayingInfoPropertyElapsedPlaybackTime: &'static NSString;
     static MPNowPlayingInfoPropertyPlaybackRate: &'static NSString;
 }
@@ -299,6 +303,31 @@ pub fn now_playing(info: Option<&NowPlaying>) {
         ] {
             if let Some(value) = number(value) {
                 set(key, &value);
+            }
+        }
+        // Which song this is: without these, cars and CarPlay show every song as
+        // track 1. Left out when unknown rather than sent as 0.
+        let count = |value: usize| -> Option<Retained<AnyObject>> {
+            msg_send![number_class, numberWithUnsignedInteger: value]
+        };
+        if info.track_number > 0 {
+            if let Some(value) = count(info.track_number as usize) {
+                set(MPMediaItemPropertyAlbumTrackNumber, &value);
+            }
+            if info.track_count >= info.track_number
+                && let Some(value) = count(info.track_count as usize)
+            {
+                set(MPMediaItemPropertyAlbumTrackCount, &value);
+            }
+        }
+        if info.queue_index < info.queue_count {
+            for (key, value) in [
+                (MPNowPlayingInfoPropertyPlaybackQueueIndex, info.queue_index),
+                (MPNowPlayingInfoPropertyPlaybackQueueCount, info.queue_count),
+            ] {
+                if let Some(value) = count(value) {
+                    set(key, &value);
+                }
             }
         }
         ARTWORK.with(|art| {
