@@ -384,6 +384,9 @@ impl Seek for BufferedDownload {
             // Unknown size: wait for the end.
             let mut state = self.shared.state.lock().unwrap();
             while !state.finished {
+                if self.shared.cancelled.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("Track selection changed"));
+                }
                 state = self.shared.changed.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
             }
             Ok(state.ended_at.unwrap_or(0))

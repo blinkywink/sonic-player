@@ -72,7 +72,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -412,6 +412,13 @@ struct App {
     start_at_clock: Option<Instant>,
     /// A song is being opened (the sink appears when it's ready).
     loading: bool,
+    /// Set when the audio in use is let go, so a download it is waiting on stops
+    /// waiting at once (see `release_audio`). Each new song gets a fresh one.
+    cancel: Arc<AtomicBool>,
+    /// Album tracks / lyrics changed since they were last saved (and when), so a
+    /// burst of changes is written to disk once instead of once per change.
+    tracks_dirty: Option<Instant>,
+    lyrics_dirty: Option<Instant>,
 }
 
 impl App {
@@ -722,7 +729,16 @@ impl App {
     fn request_art(&mut self, first_row: usize, rows: usize) {
         let wanted: Vec<usize> = self.rows.iter().skip(first_row).take(rows).flatten().copied().collect();
         for index in wanted {
-            let Some(album) = self.albums.get(index).cloned() else { continue };
+            // This runs a few times a second: skip covers that are loaded, on
+            // their way or don't exist before doing any real work.
+            let Some(album) = self.albums.get(index) else { continue };
+            if self.art.contains_key(&album.rating_key)
+                || self.pending_art.contains(&album.rating_key)
+                || (album.thumb.is_empty() && album.local_path.is_none())
+            {
+                continue;
+            }
+            let album = album.clone();
             // Covers saved on disk load right away; only downloads are limited.
             let saved = cover_file(&album.rating_key).is_some_and(|file| file.is_file());
             if !saved && self.pending_art.len() >= 6 {
@@ -1015,10 +1031,7 @@ impl App {
         // Trying the song (again) is a fresh start, in a jam too.
         self.jam_failed = None;
         self.generation += 1;
-        if let Some(sink) = &self.sink {
-            sink.stop();
-        }
-        self.sink = None;
+        self.release_audio();
         self.playing = true;
         self.next = None;
         self.last_position = 0.0;
@@ -1042,9 +1055,22 @@ impl App {
         self.last_moved = Instant::now();
         self.warm_ahead();
         let (tx, plex, generation) = (self.tx.clone(), self.plex.clone(), self.generation);
+        let cancel = self.cancel.clone();
         thread::spawn(move || {
-            let _ = tx.send(Event::Audio(generation, open_audio(plex, &track)));
+            let _ = tx.send(Event::Audio(generation, open_audio(plex, &track, cancel)));
         });
+    }
+
+    /// Lets go of the audio in use: stops it, and tells its download to stop
+    /// waiting. A song that is waiting on a stalled connection otherwise keeps
+    /// the audio thread stuck in that wait, so the next song stays silent, and
+    /// closing the audio output (which waits for that thread) freezes the app.
+    fn release_audio(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        if let Some(sink) = self.sink.take() {
+            sink.stop();
+        }
     }
 
     /// The queued next song has started playing: update everything for it, keeping
@@ -1056,9 +1082,7 @@ impl App {
         if self.last_position > 1.0 && self.last_position < length - 4.0 && self.resumes < 3 {
             self.resumes += 1;
             self.resume_at = Some(self.last_position);
-            if let Some(sink) = self.sink.take() {
-                sink.stop();
-            }
+            self.release_audio();
             self.reopen_current();
             return;
         }
@@ -1111,9 +1135,7 @@ impl App {
 
     /// Rebuilds the audio output (after a call ends) and continues the song where it was.
     fn restart_output(&mut self, play: bool) {
-        if let Some(sink) = self.sink.take() {
-            sink.stop();
-        }
+        self.release_audio();
         self.stream = None;
         self.next = None;
         self.playing = play;
@@ -1127,8 +1149,9 @@ impl App {
         self.generation += 1;
         self.loading = true;
         let (tx, plex, generation) = (self.tx.clone(), self.plex.clone(), self.generation);
+        let cancel = self.cancel.clone();
         thread::spawn(move || {
-            let _ = tx.send(Event::Audio(generation, open_audio(plex, &track)));
+            let _ = tx.send(Event::Audio(generation, open_audio(plex, &track, cancel)));
         });
     }
 
@@ -1177,15 +1200,12 @@ impl App {
     }
 
     fn stop(&mut self, ui: &MobileApp) {
-        if let Some(sink) = &self.sink {
-            sink.stop();
-        }
+        self.release_audio();
         // A song still opening shouldn't turn up afterwards.
         self.generation += 1;
         self.loading = false;
         self.resume_at = None;
         self.start_at_clock = None;
-        self.sink = None;
         self.playing = false;
         self.publish_now_playing(ui);
     }
@@ -1307,6 +1327,8 @@ impl App {
     /// so let go of the decoded covers (they reload from disk), and when nothing is
     /// playing, of the audio output too: it's rebuilt, at the same spot, on play.
     fn enter_background(&mut self, ui: &MobileApp) {
+        // iOS may close the app while it's in the background: save now.
+        self.flush_saves(true);
         let keep: HashSet<String> = [self.open_album.clone()]
             .into_iter()
             .chain(self.queue.get(self.current).map(|track| track.parent_rating_key.clone()))
@@ -1323,11 +1345,11 @@ impl App {
             return;
         }
         self.save_session(self.last_position);
-        if let Some(sink) = self.sink.take() {
+        if self.sink.is_some() {
             if let Some(track) = self.queue.get(self.current) {
                 self.start_at = Some((track.rating_key.clone(), self.last_position));
             }
-            sink.stop();
+            self.release_audio();
         }
         self.stream = None;
         self.next = None;
@@ -1443,6 +1465,25 @@ impl App {
         thread::spawn(move || write_json(cache_path("tracks.json"), &tracks));
     }
 
+    /// Writes changed album tracks and lyrics to disk: a couple of seconds after
+    /// the first change (so a burst is one write), or right away with `now`.
+    fn flush_saves(&mut self, now: bool) {
+        const WAIT: Duration = Duration::from_secs(2);
+        if self.tracks_dirty.is_some_and(|since| now || since.elapsed() >= WAIT) {
+            self.tracks_dirty = None;
+            self.save_tracks();
+        }
+        if self.lyrics_dirty.is_some_and(|since| now || since.elapsed() >= WAIT) {
+            self.lyrics_dirty = None;
+            let found: HashMap<String, Vec<lyrics::Line>> = self
+                .lyrics_cache
+                .iter()
+                .filter_map(|(key, lines)| Some((key.clone(), lines.clone()?)))
+                .collect();
+            thread::spawn(move || write_json(cache_path("lyrics.json"), &found));
+        }
+    }
+
     fn save_unsent(&self) {
         write_json(data_path("scrobbles.json"), &self.fm_unsent);
     }
@@ -1518,7 +1559,7 @@ impl App {
                 match result {
                     Ok(tracks) => {
                         self.tracks.insert(key.clone(), tracks);
-                        self.save_tracks();
+                        self.tracks_dirty.get_or_insert_with(Instant::now);
                         if key == self.open_album {
                             self.publish_tracks(ui);
                         }
@@ -1660,6 +1701,10 @@ impl App {
                 Err(error) => ui.set_toast(format!("Couldn't add: {error}").into()),
             },
             Event::TracksLoaded(tracks, replace) => {
+                // Signed out while the library was still loading: it's not wanted.
+                if self.plex.is_none() {
+                    return;
+                }
                 if replace {
                     self.tracks.clear();
                 }
@@ -1669,7 +1714,7 @@ impl App {
                     ui.set_tracks_loading(false);
                     self.publish_tracks(ui);
                 }
-                self.save_tracks();
+                self.tracks_dirty.get_or_insert_with(Instant::now);
             }
             Event::NowArt(key, bytes) => {
                 if self.now_art_pending == key {
@@ -1683,12 +1728,7 @@ impl App {
             Event::Lyrics(key, lines) if lines.is_some() => {
                 self.lyrics_pending.remove(&key);
                 self.lyrics_cache.insert(key.clone(), lines);
-                let found: HashMap<String, Vec<lyrics::Line>> = self
-                    .lyrics_cache
-                    .iter()
-                    .filter_map(|(key, lines)| Some((key.clone(), lines.clone()?)))
-                    .collect();
-                thread::spawn(move || write_json(cache_path("lyrics.json"), &found));
+                self.lyrics_dirty.get_or_insert_with(Instant::now);
                 if key == self.lyrics_key {
                     self.present_lyrics(ui);
                 }
@@ -1764,6 +1804,7 @@ impl App {
             self.fm_last_retry = Instant::now();
             self.send_scrobbles();
         }
+        self.flush_saves(false);
         // Coming back on screen: redraw everything (iOS skips drawing in the
         // background, so the play button could look stale) and re-check the state.
         let active = ios::is_active();
@@ -1799,7 +1840,7 @@ impl App {
                 if self.last_position > 1.0 && self.last_position < length - 4.0 && self.resumes < 3 {
                     self.resumes += 1;
                     self.resume_at = Some(self.last_position);
-                    self.sink = None;
+                    self.release_audio();
                     self.reopen_current();
                     return;
                 }
@@ -1847,14 +1888,15 @@ impl App {
         {
             self.next = Some((next.rating_key.clone(), false));
             let (tx, plex, generation) = (self.tx.clone(), self.plex.clone(), self.generation);
+            let cancel = self.cancel.clone();
             thread::spawn(move || {
                 let key = next.rating_key.clone();
-                let _ = tx.send(Event::Next(generation, key, open_audio(plex, &next)));
+                let _ = tx.send(Event::Next(generation, key, open_audio(plex, &next, cancel)));
             });
         }
         if ui.get_lyrics_synced() {
-            let lines = self.lyrics_cache.get(&self.lyrics_key).cloned().flatten().unwrap_or_default();
-            let index = lyrics::current(&lines, position);
+            let lines = self.lyrics_cache.get(&self.lyrics_key).and_then(|lines| lines.as_deref()).unwrap_or(&[]);
+            let index = lyrics::current(lines, position);
             if index != self.lyric_index {
                 self.lyric_index = index;
                 ui.set_lyric_index(index);
@@ -1900,13 +1942,14 @@ fn plex_cover_bytes(plex: &Plex, thumb: &str, size: u32) -> Option<Vec<u8>> {
 fn open_audio(
     plex: Option<Plex>,
     track: &Entry,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(Decoder<BufReader<Box<dyn AudioInput>>>, Option<plex::Loudness>)> {
     let loudness = match &track.local_path {
         #[cfg(not(target_os = "ios"))]
         Some(path) => local::loudness(path),
         _ => plex.as_ref().and_then(|plex| plex.loudness(track)),
     };
-    let (input, length, _) = stream::open_track(plex, track, Arc::new(AtomicBool::new(false)))?;
+    let (input, length, _) = stream::open_track(plex, track, cancel)?;
     let input: Box<dyn AudioInput> = Box::new(input);
     let mut decoder = Decoder::builder().with_data(BufReader::new(input)).with_seekable(true);
     if let Some(length) = length {
@@ -2043,6 +2086,9 @@ fn main() -> Result<()> {
         jam_pushed_at: Instant::now(),
         start_at_clock: None,
         loading: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        tracks_dirty: None,
+        lyrics_dirty: None,
     }));
     {
         let mut app = app.borrow_mut();
@@ -2201,6 +2247,7 @@ fn main() -> Result<()> {
         app.plex = None;
         app.albums.clear();
         app.tracks.clear();
+        app.tracks_dirty = None;
         app.queue.clear();
         app.current = 0;
         app.start_at = None;
