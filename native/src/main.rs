@@ -71,7 +71,8 @@ enum Event {
     Audio(u64, Result<Audio>),
     SeekFinished(u64, Option<String>),
     Prefetched(u64, Result<Audio>),
-    Lyrics(String, Option<Vec<lyrics::Line>>),
+    /// A song's lyrics; an error means the lookup itself failed (offline).
+    Lyrics(String, Result<Option<Vec<lyrics::Line>>>),
     /// The system default output device and every output device, by name.
     AudioDevices(Option<String>, Vec<String>),
     /// Listen along: the jam changed, or its connection did.
@@ -166,6 +167,8 @@ struct State {
     lyrics_cache: HashMap<String, Option<Vec<lyrics::Line>>>,
     /// Lookups in flight, so the current and the preloaded next track are fetched once.
     lyrics_pending: HashSet<String>,
+    /// Songs whose lookup failed: tried again the next time they play.
+    lyrics_failed: HashSet<String>,
     lyrics_chars: usize,
     lyric_index: i32,
     plex: Option<Plex>,
@@ -184,6 +187,8 @@ struct State {
     last_tick: Instant,
     last_save: Instant,
     playback_restored: bool,
+    /// Where the window is, to open it there next time.
+    window: Option<library::WindowPlace>,
     was_playing: bool,
     query: String,
     albums: Vec<Entry>,
@@ -226,6 +231,11 @@ struct State {
     cancel_audio: Arc<AtomicBool>,
     prefetch: Option<Prefetch>,
     prefetch_id: u64,
+    /// The last song that couldn't be preloaded (its key) and when, so it isn't
+    /// tried again on every tick.
+    prefetch_failed: Option<(String, Instant)>,
+    /// Albums whose covers are on screen now; these are never dropped from memory.
+    on_screen: HashSet<String>,
     handoff: Option<Handoff>,
     player: Option<Player>,
     volume: f32,
@@ -551,6 +561,15 @@ impl State {
         });
     }
 
+    fn close_album(&mut self, ui: &Sonic) {
+        self.tracks.clear();
+        ui.set_selected_key("".into());
+        ui.set_album_title("".into());
+        ui.set_album_year("".into());
+        ui.set_album_artist("".into());
+        ui.set_tracks(ModelRc::default());
+    }
+
     fn present_tracks(&mut self, ui: &Sonic, tracks: Vec<Entry>) {
         ui.set_tracks(track_model(&tracks));
         self.tracks = tracks;
@@ -687,6 +706,7 @@ impl State {
 
     fn capture_preferences(&mut self, ui: &Sonic) {
         self.data.preferences = Preferences {
+            window: self.window,
             theme: ui.get_theme_value().to_string(),
             text_mode: ui.get_text_mode(),
             auto_art_theme: ui.get_auto_art_theme(),
@@ -764,6 +784,9 @@ impl State {
         let key = track.map(|t| t.rating_key.clone()).unwrap_or_default();
         if key != self.lyrics_key {
             self.lyrics_key.clone_from(&key);
+            if self.lyrics_failed.remove(&key) {
+                self.lyrics_cache.remove(&key);
+            }
             if self.lyrics_cache.contains_key(&key) || key.is_empty() {
                 self.present_lyrics(ui);
             } else if let Some(track) = track.cloned() {
@@ -832,6 +855,8 @@ impl State {
         ui.set_lyric_index(-1);
         ui.set_lyrics_status(if self.lyrics_key.is_empty() || !self.lyrics.is_empty() {
             "".into()
+        } else if self.lyrics_failed.contains(&self.lyrics_key) {
+            "Couldn't look up lyrics right now.".into()
         } else if ui.get_online_lyrics() {
             "No lyrics found for this song.".into()
         } else {
@@ -960,7 +985,10 @@ impl State {
             return;
         }
         if tracks.iter().any(|track| track.local_path.is_none()) {
-            let Some(plex) = &self.plex else { return };
+            let Some(plex) = &self.plex else {
+                ui.set_notice("Connect to Plex to add this to a playlist.".into());
+                return;
+            };
             if playlist
                 .server_id
                 .as_ref()
@@ -1556,6 +1584,13 @@ impl State {
         {
             return;
         }
+        if self
+            .prefetch_failed
+            .as_ref()
+            .is_some_and(|(key, at)| *key == track.rating_key && at.elapsed() < PRELOAD_RETRY)
+        {
+            return;
+        }
         self.discard_prefetch();
         self.prefetch_id += 1;
         let id = self.prefetch_id;
@@ -1839,6 +1874,14 @@ impl State {
                         );
                         self.local_albums = albums;
                         self.rebuild_library(ui);
+                        // Keep the open album in step with what's on disk now.
+                        let open = ui.get_selected_key().to_string();
+                        if open.starts_with("local-album:") {
+                            match self.loaded_tracks.get(&open).cloned() {
+                                Some(tracks) => self.present_tracks(ui, tracks),
+                                None => self.close_album(ui),
+                            }
+                        }
                         ui.set_local_status(
                             format!("{} tracks loaded.", ui.get_local_count()).into(),
                         );
@@ -1854,7 +1897,7 @@ impl State {
                         self.loaded_tracks.insert(key, tracks.clone());
                         self.use_tracks(ui, tx, tracks, action, target);
                     }
-                    Err(error) => ui.set_notice(format!("Tracks: {error}").into()),
+                    Err(error) => ui.set_notice(format!("Couldn't load this album's songs: {error}").into()),
                 }
             }
             Event::Tracks(generation, key, result) if generation == self.cache_generation => {
@@ -1874,7 +1917,10 @@ impl State {
                             self.present_tracks(ui, tracks);
                         }
                     }
-                    Err(error) if selected => ui.set_notice(format!("Tracks: {error}").into()),
+                    Err(error) if selected => {
+                        ui.set_tracks_status("Couldn't load these songs.".into());
+                        ui.set_notice(format!("Couldn't load this album's songs: {error}").into());
+                    }
                     Err(_) => {}
                 }
             }
@@ -1891,12 +1937,7 @@ impl State {
                         let evicted = self
                             .artwork
                             .keys()
-                            .find(|cached| {
-                                self.lookup
-                                    .get(*cached)
-                                    .is_some_and(|index| !self.visible.contains(index))
-                            })
-                            .or_else(|| self.artwork.keys().next())
+                            .find(|cached| !self.on_screen.contains(*cached))
                             .cloned();
                         if let Some(key) = &evicted {
                             self.artwork.remove(key);
@@ -1980,6 +2021,10 @@ impl State {
             }
             Event::Lyrics(key, lines) => {
                 self.lyrics_pending.remove(&key);
+                let lines = lines.unwrap_or_else(|_| {
+                    self.lyrics_failed.insert(key.clone());
+                    None
+                });
                 let found = lines.is_some();
                 self.lyrics_cache.insert(key.clone(), lines);
                 if found {
@@ -2018,6 +2063,7 @@ impl State {
                     } else if let Ok(audio) = result {
                         prefetch.audio = Some(audio);
                     } else {
+                        self.prefetch_failed = Some((prefetch.key.clone(), Instant::now()));
                         self.prefetch = None;
                     }
                 }
@@ -2059,7 +2105,8 @@ impl State {
                     }
                     // Deleted from Plex since the library was saved: move on
                     // (but not round and round a queue of missing songs).
-                    Err(err) if is_not_found(&err) => {
+                    Err(err) if is_not_found(&err) || self.current_file_missing() => {
+                        let place = if self.current_file_missing() { "on this computer" } else { "on Plex" };
                         self.forget_resume();
                         if let Some(track) = self.queue.get(self.current) {
                             let album = track.parent_rating_key.clone();
@@ -2069,9 +2116,9 @@ impl State {
                         let next = self.current + 1;
                         if self.missing_skips >= self.queue.len() || (next >= self.queue.len() && self.repeat_mode == 0) {
                             self.missing_skips = 0;
-                            ui.set_playback_error("These songs aren't on Plex anymore.".into());
+                            ui.set_playback_error(format!("These songs aren't {place} anymore.").into());
                         } else {
-                            ui.set_notice("That song isn't on Plex anymore; skipped it.".into());
+                            ui.set_notice(format!("That song isn't {place} anymore; skipped it.").into());
                             self.start(ui, tx, next % self.queue.len());
                         }
                     }
@@ -2083,6 +2130,14 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// Whether the current song is a local file that was moved or deleted.
+    fn current_file_missing(&self) -> bool {
+        self.queue
+            .get(self.current)
+            .and_then(|track| track.local_path.as_ref())
+            .is_some_and(|path| !path.exists())
     }
 
     /// Loads album tracks and loudness in the background: only what isn't saved yet,
@@ -2498,7 +2553,9 @@ impl State {
             {
                 position += set_at.elapsed().as_secs_f32();
             }
-            self.seek(tx, Duration::from_secs_f32(position));
+            if let Ok(at) = Duration::try_from_secs_f32(position.max(0.0)) {
+                self.seek(tx, at);
+            }
         }
         // The jump to the resume spot isn't a seek to share.
         self.jam_quiet_until = self.jam_quiet_until.max(Instant::now() + Duration::from_secs(1));
@@ -2789,6 +2846,13 @@ fn warm(plex: &Option<Plex>, track: &Entry) {
     });
 }
 
+/// How long to wait before preloading a song again after it failed.
+const PRELOAD_RETRY: Duration = Duration::from_secs(20);
+
+/// The largest cover (per side) that's opened: big scans in local files are fine,
+/// but nothing that could use up the memory.
+const MAX_COVER_SIDE: u32 = 6000;
+
 /// Album covers in grids and lists. 320 px is sharper than any tile at 150% scaling
 /// and keeps the cover cache small; Now Playing loads its own larger copy.
 const THUMB_SIZE: u32 = 320;
@@ -2836,8 +2900,8 @@ fn decode_cover(data: &[u8]) -> Option<Art> {
     let radius = TILE_RADIUS_PX.load(Ordering::Relaxed) as f32;
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
     reader.limits(limits);
     let mut pixels = reader
         .decode()
@@ -2877,8 +2941,8 @@ fn decode_cover_at_size(data: &[u8], size: u32) -> Option<Art> {
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
     reader.limits(limits);
     let image = reader.decode().ok()?;
     let pixels = if image.width().max(image.height()) > size {
@@ -3405,6 +3469,46 @@ fn window_on_screen(ui: &Sonic) -> bool {
     return !ui.window().is_minimized();
 }
 
+/// Where the window is now, or None while there's nothing worth remembering
+/// (hidden, minimized or not created yet).
+fn window_place(ui: &Sonic, last: Option<library::WindowPlace>) -> Option<library::WindowPlace> {
+    let window = ui.window();
+    #[cfg(windows)]
+    if !desktop::window_created(ui) {
+        return None;
+    }
+    let size = window.size();
+    if !window_on_screen(ui) || size.width == 0 || size.height == 0 {
+        return None;
+    }
+    if window.is_maximized() {
+        return Some(library::WindowPlace { maximized: true, ..last.unwrap_or_default() });
+    }
+    let position = window.position();
+    Some(library::WindowPlace {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+        maximized: false,
+    })
+}
+
+/// Puts the window back where it was. Call before it is first shown; maximizing
+/// has to wait until it's on screen, or it is drawn at its unmaximized size.
+fn restore_window(ui: &Sonic, place: library::WindowPlace) {
+    let window = ui.window();
+    // Zero when the window has only ever been seen maximized.
+    if place.width > 0 && place.height > 0 {
+        window.set_size(slint::PhysicalSize::new(place.width, place.height));
+        // Elsewhere the desktop places windows itself.
+        #[cfg(windows)]
+        if desktop::on_a_monitor(&place) {
+            window.set_position(slint::PhysicalPosition::new(place.x, place.y));
+        }
+    }
+}
+
 fn clock(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -3422,10 +3526,19 @@ fn main() -> Result<()> {
     let ui = Sonic::new()?;
     let (data, can_save) = match library::load() {
         Ok(data) => (data, true),
-        Err(error) => {
-            ui.set_playback_error(format!("Couldn't read your saved data: {error}").into());
-            (LibraryData::default(), false)
-        }
+        Err(error) => match library::set_aside_damaged(&error) {
+            Some(aside) => {
+                ui.set_playback_error(
+                    format!("Your saved data was damaged, so Sonic started fresh. The old file is kept at {}", aside.display())
+                        .into(),
+                );
+                (LibraryData::default(), true)
+            }
+            None => {
+                ui.set_playback_error(format!("Couldn't read your saved data: {error}").into());
+                (LibraryData::default(), false)
+            }
+        },
     };
     let preferences = data.preferences.clone();
     ui.set_theme_value(preferences.theme.as_str().into());
@@ -3517,6 +3630,7 @@ fn main() -> Result<()> {
         lyrics: Vec::new(),
         lyrics_cache: HashMap::new(),
         lyrics_pending: HashSet::new(),
+        lyrics_failed: HashSet::new(),
         lyrics_chars: 34,
         lyric_index: -1,
         plex: None,
@@ -3536,6 +3650,7 @@ fn main() -> Result<()> {
         last_tick: Instant::now(),
         last_save: Instant::now(),
         playback_restored: false,
+        window: preferences.window,
         was_playing: false,
         query: String::new(),
         albums: Vec::new(),
@@ -3575,6 +3690,8 @@ fn main() -> Result<()> {
         cancel_audio: Arc::new(AtomicBool::new(false)),
         prefetch: None,
         prefetch_id: 0,
+        prefetch_failed: None,
+        on_screen: HashSet::new(),
         handoff: None,
         player: None,
         volume: preferences.volume.clamp(0.0, 1.0),
@@ -3598,11 +3715,15 @@ fn main() -> Result<()> {
                     .set_title("Open audio in Sonic")
                     .add_filter(
                         "Audio",
-                        &["mp3", "flac", "wav", "m4a", "aac", "opus", "ogg"],
+                        &["mp3", "flac", "wav", "m4a", "aac", "opus", "ogg", "aiff", "aif"],
                     )
                     .pick_files();
                 if let Some(paths) = paths {
                     let tracks = local_entries(paths);
+                    if tracks.is_empty() {
+                        ui.set_notice("Couldn't open those files.".into());
+                        return;
+                    }
                     state.borrow_mut().load_queue(&ui, &tx, tracks, 0);
                     ui.set_page(2);
                 }
@@ -3635,12 +3756,7 @@ fn main() -> Result<()> {
         let (state, weak) = (state.clone(), ui.as_weak());
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            state.borrow_mut().tracks.clear();
-            ui.set_selected_key("".into());
-            ui.set_album_title("".into());
-            ui.set_album_year("".into());
-            ui.set_album_artist("".into());
-            ui.set_tracks(ModelRc::default());
+            state.borrow_mut().close_album(&ui);
         }
     });
     ui.on_select_album({
@@ -3670,6 +3786,11 @@ fn main() -> Result<()> {
                 return;
             }
             ui.set_tracks(ModelRc::default());
+            ui.set_tracks_status(if state.plex.is_some() || ui.get_connecting() {
+                "Loading…".into()
+            } else {
+                "Connect to Plex to see these songs.".into()
+            });
             state.fetch_tracks(key.as_str(), &tx);
         }
     });
@@ -3764,11 +3885,12 @@ fn main() -> Result<()> {
                 }
                 y = next;
             }
-            for index in visible
+            let visible: Vec<usize> = visible
                 .into_iter()
-                .map(|row| state.visible[row])
-                .collect::<Vec<_>>()
-            {
+                .filter_map(|row| state.visible.get(row).copied())
+                .collect();
+            state.on_screen = visible.iter().map(|&index| state.albums[index].rating_key.clone()).collect();
+            for index in visible {
                 if state.pending_art.len() >= 4 {
                     break;
                 }
@@ -3840,15 +3962,11 @@ fn main() -> Result<()> {
                 state.scan_local(&ui, &tx);
             } else {
                 if ui.get_selected_key().as_str().starts_with("local-album:") {
-                    state.tracks.clear();
-                    ui.set_selected_key("".into());
-                    ui.set_album_title("".into());
-                    ui.set_album_year("".into());
-                    ui.set_album_artist("".into());
-                    ui.set_tracks(ModelRc::default());
+                    state.close_album(&ui);
                 }
                 state.local_scan += 1;
                 state.local_only = false;
+                ui.set_source_index(0);
                 state.local_albums.clear();
                 state
                     .loaded_tracks
@@ -3885,7 +4003,7 @@ fn main() -> Result<()> {
         let seen = log.with_extension("seen");
         let reported: u64 = std::fs::read_to_string(&seen).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
         if size > reported {
-            ui.set_playback_error(format!("Sonic closed unexpectedly last time. Details: {}", log.display()).into());
+            ui.set_playback_error(format!("Sonic ran into a problem last time. Details: {}", log.display()).into());
             let _ = std::fs::write(&seen, size.to_string());
         }
     }
@@ -3920,13 +4038,11 @@ fn main() -> Result<()> {
         move || {
             let Some(ui) = weak.upgrade() else { return };
             #[cfg(windows)]
-            if let Some(path) = desktop::pick_folder(&ui) {
-                state.borrow_mut().add_local_folder(&ui, &tx, path);
-            }
+            let picked = desktop::pick_folder(&ui);
             #[cfg(not(windows))]
-            {
-                let _ = (&state, &tx);
-                ui.set_local_status("Paste the folder path and press Add.".into());
+            let picked = rfd::FileDialog::new().set_title("Choose a music folder").pick_folder();
+            if let Some(path) = picked {
+                state.borrow_mut().add_local_folder(&ui, &tx, path);
             }
         }
     });
@@ -4226,7 +4342,7 @@ fn main() -> Result<()> {
                 if row == state.current {
                     if row < state.queue.len() {
                         // The next song takes its place (paused if it was paused).
-                        state.pause_after_start = !ui.get_playing();
+                        state.pause_after_start = !state.jam_playing(&ui);
                         state.start(&ui, &tx, row);
                     } else if state.repeat_mode == 1 {
                         state.start(&ui, &tx, 0);
@@ -4426,12 +4542,13 @@ fn main() -> Result<()> {
             else {
                 return;
             };
-            let Ok(file) = File::open(path) else { return };
             let mut data = Vec::new();
-            if file.take(8 * 1024 * 1024).read_to_end(&mut data).is_err() {
-                return;
-            }
-            let Some(pixels) = decode_cover(&data) else {
+            let pixels = File::open(path)
+                .and_then(|file| file.take(32 * 1024 * 1024).read_to_end(&mut data))
+                .ok()
+                .and_then(|_| decode_cover(&data));
+            let Some(pixels) = pixels else {
+                ui.set_notice("Couldn't read that picture.".into());
                 return;
             };
             let mut encoded = Vec::new();
@@ -4629,18 +4746,14 @@ fn main() -> Result<()> {
                 .retain(|key, _| key.starts_with("local-album:"));
             state.albums.clear();
             state.lookup.clear();
-            state.tracks.clear();
             state.artwork.clear();
             state.pending_art.clear();
             state.missing_art.clear();
             state.query.clear();
             state.rebuild_library(&ui);
             ui.set_connected(false);
-            ui.set_selected_key("".into());
-            ui.set_album_title("".into());
-            ui.set_album_year("".into());
-            ui.set_album_artist("".into());
-            ui.set_tracks(ModelRc::default());
+            ui.set_search_text("".into());
+            state.close_album(&ui);
             ui.set_status(match forget {
                 Ok(()) => "Connect Plex to browse your music.".into(),
                 Err(err) => format!(
@@ -4707,6 +4820,7 @@ fn main() -> Result<()> {
             let mut state = state.borrow_mut();
             // Let tracks without lyrics be looked up again with the new setting.
             state.lyrics_cache.retain(|_, lines| lines.is_some());
+            state.lyrics_failed.clear();
             state.lyrics_key.clear();
             state.save(&ui, "Lyrics setting saved");
         }
@@ -4922,7 +5036,9 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let picked = desktop::pick_image(&ui);
             #[cfg(not(windows))]
-            let picked: Option<PathBuf> = None;
+            let picked = rfd::FileDialog::new()
+                .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                .pick_file();
             let Some(avatar) = picked
                 .and_then(|path| std::fs::read(path).ok())
                 .and_then(|bytes| jam::avatar_from_image(&bytes))
@@ -5082,6 +5198,10 @@ fn main() -> Result<()> {
     let timer = Timer::default();
     let mut media = media::Media::default();
     let weak = ui.as_weak();
+    if let Some(place) = preferences.window {
+        restore_window(&ui, place);
+    }
+    let mut maximize = preferences.window.is_some_and(|place| place.maximized);
     #[cfg(windows)]
     ui.show()?;
     // The native window only exists once the event loop runs, so the tray (which also
@@ -5117,6 +5237,17 @@ fn main() -> Result<()> {
             }
         }
         let mut state = state.borrow_mut();
+        if let Some(place) = window_place(&ui, state.window) {
+            if maximize {
+                maximize = false;
+                #[cfg(windows)]
+                desktop::maximize(&ui);
+                #[cfg(not(windows))]
+                ui.window().set_maximized(true);
+            } else {
+                state.window = Some(place);
+            }
+        }
         let now = Instant::now();
         if now.duration_since(state.last_save) >= Duration::from_secs(2) {
             state.last_save = now;

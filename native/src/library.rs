@@ -20,9 +20,23 @@ pub struct Playlist {
     pub cover: Vec<u8>,
 }
 
+/// Where the window was, in physical pixels: the size inside the frame and the
+/// frame's top left corner. While maximized, these stay at the size to go back to.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Preferences {
+    /// None until Sonic has been opened once.
+    pub window: Option<WindowPlace>,
     pub theme: String,
     pub text_mode: i32,
     pub auto_art_theme: bool,
@@ -72,6 +86,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            window: None,
             theme: "#0f172a".into(),
             text_mode: 0,
             auto_art_theme: false,
@@ -156,6 +171,26 @@ pub fn load() -> Result<LibraryData> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LibraryData::default()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Moves saved data that can't be understood (a damaged file) out of the way, so
+/// Sonic can start fresh and save again. Returns where it went. Nothing is moved
+/// when the file just couldn't be read this time.
+pub fn set_aside_damaged(error: &anyhow::Error) -> Option<PathBuf> {
+    let damaged = error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|error| !error.is_io());
+    if !damaged {
+        return None;
+    }
+    let path = path()?;
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_secs())
+        .unwrap_or(0);
+    let aside = path.with_file_name(format!("library-damaged-{when}.json"));
+    fs::rename(&path, &aside).ok()?;
+    Some(aside)
 }
 
 /// Each save gets the next number; a write never replaces a newer one on disk.

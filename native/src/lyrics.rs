@@ -1,6 +1,7 @@
 //! Lyrics for the Now Playing view: a sidecar `.lrc` file, embedded tags, or LRCLIB.
 
 use crate::plex::Entry;
+use anyhow::Result;
 use lofty::{file::TaggedFileExt, tag::ItemKey};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -131,13 +132,14 @@ pub fn current(lines: &[Line], position: f32) -> i32 {
 }
 
 /// Looks up lyrics for a track. Local sources are tried first; `online` allows LRCLIB.
-pub fn find(track: &Entry, online: bool) -> Option<Vec<Line>> {
+/// `Ok(None)` means there are none; an error means the lookup itself failed (offline).
+pub fn find(track: &Entry, online: bool) -> Result<Option<Vec<Line>>> {
     if let Some(path) = &track.local_path {
         let sidecar = path.with_extension("lrc");
         if let Ok(text) = std::fs::read_to_string(&sidecar) {
             let lines = parse(&text);
             if !lines.is_empty() {
-                return Some(lines);
+                return Ok(Some(lines));
             }
         }
         if let Some(text) = lofty::read_from_path(path).ok().and_then(|file| {
@@ -147,11 +149,11 @@ pub fn find(track: &Entry, online: bool) -> Option<Vec<Line>> {
         }) {
             let lines = parse(&text);
             if !lines.is_empty() {
-                return Some(lines);
+                return Ok(Some(lines));
             }
         }
     }
-    if online { lrclib(track) } else { None }
+    if online { lrclib(track) } else { Ok(None) }
 }
 
 #[derive(Deserialize)]
@@ -178,15 +180,14 @@ impl Record {
     }
 }
 
-fn lrclib(track: &Entry) -> Option<Vec<Line>> {
+fn lrclib(track: &Entry) -> Result<Option<Vec<Line>>> {
     if track.title.trim().is_empty() || track.artist().trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("SonicPlayer/0.1")
-        .build()
-        .ok()?;
+        .build()?;
     let seconds = (track.duration / 1000).to_string();
     let exact = client
         .get("https://lrclib.net/api/get")
@@ -202,7 +203,7 @@ fn lrclib(track: &Entry) -> Option<Vec<Line>> {
         .and_then(|response| response.json::<Record>().ok())
         .and_then(|record| record.lines());
     if exact.is_some() {
-        return exact;
+        return Ok(exact);
     }
     // No exact match: search and prefer a result with timestamps.
     let results = client
@@ -211,11 +212,10 @@ fn lrclib(track: &Entry) -> Option<Vec<Line>> {
             ("artist_name", track.artist()),
             ("track_name", track.title.as_str()),
         ])
-        .send()
-        .ok()
-        .filter(|response| response.status().is_success())
-        .and_then(|response| response.json::<Vec<Record>>().ok())?;
-    results
+        .send()?
+        .error_for_status()?
+        .json::<Vec<Record>>()?;
+    Ok(results
         .iter()
         .find(|r| {
             r.synced_lyrics
@@ -223,7 +223,7 @@ fn lrclib(track: &Entry) -> Option<Vec<Line>> {
                 .is_some_and(|s| !s.trim().is_empty())
         })
         .or_else(|| results.first())
-        .and_then(Record::lines)
+        .and_then(Record::lines))
 }
 
 /// Lays out lines for the lyrics panel by estimating word wrap at `chars` per row.

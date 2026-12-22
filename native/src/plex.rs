@@ -947,7 +947,14 @@ impl Plex {
             .find_map(|m| m.parts.first())
             .context("Plex gave this track no playable file")?;
         let range = format!("bytes={offset}-");
-        self.send(&part.key, |request| request.timeout(Duration::from_secs(120)).header("Range", range.as_str()))
+        let response =
+            self.send(&part.key, |request| request.timeout(Duration::from_secs(120)).header("Range", range.as_str()))?;
+        // A server that ignores the range sends the song from the start; saved at
+        // `offset`, that would be the wrong audio.
+        if offset > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            bail!("The server can't resume this song");
+        }
+        Ok(response)
     }
 
     pub fn track_audio(&self, track: &Entry) -> Result<reqwest::blocking::Response> {

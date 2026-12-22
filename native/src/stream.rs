@@ -26,6 +26,9 @@ const SPLIT_AT: u64 = 6 * 1024 * 1024;
 const RETRY_FOR: Duration = Duration::from_secs(120);
 /// Reading this far ahead of the download moves the download there instead of waiting.
 const JUMP_DISTANCE: u64 = 512 * 1024;
+/// Connections in a row that open but send nothing before giving up (about two
+/// minutes, with the pauses between them).
+const MAX_EMPTY: u32 = 30;
 
 /// Reopens the song from a byte offset (an HTTP range request).
 pub type Reopen = Arc<dyn Fn(u64) -> io::Result<Box<dyn Read + Send>> + Send + Sync>;
@@ -148,6 +151,21 @@ impl Shared {
         }
         Err(last_error)
     }
+
+    /// Like `connect`, for a connection that ended. `empty` counts the ones in a
+    /// row that sent nothing: each waits longer, so a server that accepts and then
+    /// drops every request isn't asked again hundreds of times a second.
+    fn reconnect(&self, offset: u64, error: io::Error, empty: &mut u32) -> io::Result<Box<dyn Read + Send>> {
+        if *empty >= MAX_EMPTY {
+            return Err(error);
+        }
+        if *empty > 0 && self.reopen.is_some() {
+            let pause = Duration::from_millis(300) * 2u32.pow((*empty - 1).min(4));
+            thread::sleep(pause.min(Duration::from_secs(4)));
+        }
+        *empty += 1;
+        self.connect(offset, error)
+    }
 }
 
 #[derive(Clone)]
@@ -261,6 +279,7 @@ fn main_download(shared: &Shared, mut stream: Box<dyn Read + Send>, temp: tempfi
     let result = (|| -> io::Result<()> {
         let mut offset = 0u64;
         let mut buffer = vec![0u8; 64 * 1024];
+        let mut empty = 0;
         loop {
             if shared.stopped() {
                 return Ok(());
@@ -272,6 +291,7 @@ fn main_download(shared: &Shared, mut stream: Box<dyn Read + Send>, temp: tempfi
             {
                 offset = target;
                 stream = shared.connect(target, io::Error::other("Jump"))?;
+                empty = 0;
             }
             match stream.read(&mut buffer) {
                 Ok(0) => {
@@ -283,7 +303,8 @@ fn main_download(shared: &Shared, mut stream: Box<dyn Read + Send>, temp: tempfi
                         None => return Ok(()),
                         Some(gap) if shared.reopen.is_some() => {
                             offset = gap;
-                            stream = shared.connect(gap, io::Error::other("Gap"))?;
+                            let ended = io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete Plex track");
+                            stream = shared.reconnect(gap, ended, &mut empty)?;
                         }
                         Some(_) => {
                             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete Plex track"));
@@ -291,6 +312,7 @@ fn main_download(shared: &Shared, mut stream: Box<dyn Read + Send>, temp: tempfi
                     }
                 }
                 Ok(count) => {
+                    empty = 0;
                     let count = match shared.length {
                         Some(length) => count.min(length.saturating_sub(offset) as usize),
                         None => count,
@@ -317,7 +339,7 @@ fn main_download(shared: &Shared, mut stream: Box<dyn Read + Send>, temp: tempfi
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 // The connection dropped: carry on from the same byte.
-                Err(error) => stream = shared.connect(offset, error)?,
+                Err(error) => stream = shared.reconnect(offset, error, &mut empty)?,
             }
         }
     })();
@@ -562,6 +584,22 @@ mod tests {
         input.read_to_end(&mut out).unwrap();
         assert_eq!(out, data);
         assert_eq!(offsets.lock().unwrap().first(), Some(&50_000));
+    }
+
+    #[test]
+    fn a_server_that_keeps_dropping_is_not_hammered() {
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        let reopen: Reopen = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Broken) as Box<dyn Read + Send>)
+        });
+        let input =
+            BufferedDownload::with_options(Broken, Some(1_000), Arc::default(), Some(reopen), None).unwrap();
+        thread::sleep(Duration::from_millis(1_000));
+        drop(input);
+        let tries = tries.load(Ordering::Relaxed);
+        assert!((2..=4).contains(&tries), "{tries} connections in a second");
     }
 
     #[test]

@@ -102,7 +102,30 @@ fn cover_file(ui: &Sonic, number: u32) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// Whether there's a desktop session bus for media keys. The media library
+/// panics without one (a bare window manager, a container).
+#[cfg(target_os = "linux")]
+fn session_bus_running() -> bool {
+    use std::os::unix::{ffi::OsStrExt, net::UnixStream};
+    if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        && !address.is_empty()
+    {
+        // Only plain socket paths can be checked; trust the other kinds.
+        return address.split(';').any(|one| match one.strip_prefix("unix:path=") {
+            Some(path) => UnixStream::connect(path.split(',').next().unwrap_or(path)).is_ok(),
+            None => !one.is_empty(),
+        });
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.as_bytes().is_empty())
+        .is_some_and(|dir| UnixStream::connect(std::path::Path::new(&dir).join("bus")).is_ok())
+}
+
 fn connect(ui: &Sonic) -> Option<MediaControls> {
+    #[cfg(target_os = "linux")]
+    if !session_bus_running() {
+        return None;
+    }
     #[cfg(windows)]
     let hwnd = {
         let handle = ui.window().window_handle();

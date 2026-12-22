@@ -9,6 +9,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
         System::{Registry::*, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -117,6 +118,33 @@ impl Tray {
             Some(Self { data, custom_icon })
         }
     }
+}
+
+/// Whether the native window exists yet (it's created once the event loop runs).
+pub fn window_created(ui: &crate::Sonic) -> bool {
+    let handle = ui.window().window_handle();
+    matches!(handle.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Win32(_)))
+}
+
+/// Maximizes the window like its title bar button does. Slint's own call sets the
+/// old size again right after.
+pub fn maximize(ui: &crate::Sonic) {
+    let handle = ui.window().window_handle();
+    if let Ok(RawWindowHandle::Win32(handle)) = handle.window_handle().map(|h| h.as_raw()) {
+        unsafe { ShowWindow(handle.hwnd.get() as HWND, SW_MAXIMIZE) };
+    }
+}
+
+/// Whether the window's title bar would land on a connected monitor, so it can
+/// still be reached after one is unplugged.
+pub fn on_a_monitor(place: &crate::library::WindowPlace) -> bool {
+    let bar = RECT {
+        left: place.x + 40,
+        top: place.y + 8,
+        right: place.x + (place.width as i32 - 40).max(41),
+        bottom: place.y + 32,
+    };
+    unsafe { !MonitorFromRect(&bar, MONITOR_DEFAULTTONULL).is_null() }
 }
 
 /// Whether Sonic's window is on screen (not hidden in the tray or minimized).

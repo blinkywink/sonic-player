@@ -88,6 +88,8 @@ const COVER_SIZE: u32 = 360;
 /// and reloaded from disk. A screenful at 2 per row is a dozen, so this still
 /// covers a lot of scrolling back and forth.
 const COVER_CACHE: usize = 60;
+/// How long before a cover that couldn't be loaded is tried again.
+const ART_RETRY: Duration = Duration::from_secs(60);
 /// Lock screen artwork size (the system scales it down as needed).
 const NOW_ART_SIZE: u32 = 1024;
 /// How often failed scrobbles are retried.
@@ -106,7 +108,8 @@ enum Event {
     Tracks(String, Result<Vec<Entry>>),
     Art(String, Option<Art>),
     Audio(u64, Result<(Decoder<BufReader<Box<dyn AudioInput>>>, Option<plex::Loudness>)>),
-    Lyrics(String, Option<Vec<lyrics::Line>>),
+    /// A song's lyrics; an error means the lookup itself failed (offline).
+    Lyrics(String, Result<Option<Vec<lyrics::Line>>>),
     /// Full-size cover (encoded) for the lock screen, by album key.
     NowArt(String, Option<Vec<u8>>),
     /// An album's tracks to add to the queue (fetched because they weren't saved).
@@ -328,6 +331,9 @@ struct App {
     art: HashMap<String, Image>,
     art_order: VecDeque<String>,
     pending_art: HashSet<String>,
+    /// Covers that couldn't be loaded, and when, so they aren't asked for again
+    /// several times a second.
+    failed_art: HashMap<String, Instant>,
     queue: Vec<Entry>,
     current: usize,
     generation: u64,
@@ -734,6 +740,7 @@ impl App {
             let Some(album) = self.albums.get(index) else { continue };
             if self.art.contains_key(&album.rating_key)
                 || self.pending_art.contains(&album.rating_key)
+                || self.failed_art.get(&album.rating_key).is_some_and(|at| at.elapsed() < ART_RETRY)
                 || (album.thumb.is_empty() && album.local_path.is_none())
             {
                 continue;
@@ -1491,6 +1498,7 @@ impl App {
     fn receive(&mut self, ui: &MobileApp, event: Event) {
         match event {
             Event::Library(Ok((plex, mut albums))) => {
+                self.failed_art.clear();
                 ui.set_connecting(false);
                 ui.set_signed_in(true);
                 ui.set_status(format!("{} albums from Plex.", albums.len()).into());
@@ -1570,7 +1578,10 @@ impl App {
             Event::Art(key, art) => {
                 self.pending_art.remove(&key);
                 if let Some(art) = art {
+                    self.failed_art.remove(&key);
                     self.store_art(ui, key, art);
+                } else {
+                    self.failed_art.insert(key, Instant::now());
                 }
             }
             Event::Audio(generation, result) if generation == self.generation => match result {
@@ -1725,17 +1736,21 @@ impl App {
                     self.publish_system();
                 }
             }
-            Event::Lyrics(key, lines) if lines.is_some() => {
+            Event::Lyrics(key, Ok(Some(lines))) => {
                 self.lyrics_pending.remove(&key);
-                self.lyrics_cache.insert(key.clone(), lines);
+                self.lyrics_cache.insert(key.clone(), Some(lines));
                 self.lyrics_dirty.get_or_insert_with(Instant::now);
                 if key == self.lyrics_key {
                     self.present_lyrics(ui);
                 }
             }
-            Event::Lyrics(key, lines) => {
+            Event::Lyrics(key, result) => {
                 self.lyrics_pending.remove(&key);
-                self.lyrics_cache.insert(key.clone(), lines);
+                // A lookup that failed (offline) isn't remembered as "no lyrics":
+                // it's tried again the next time the song plays.
+                if result.is_ok() {
+                    self.lyrics_cache.insert(key.clone(), None);
+                }
                 if key == self.lyrics_key {
                     self.present_lyrics(ui);
                 }
@@ -2034,6 +2049,7 @@ fn main() -> Result<()> {
         art: HashMap::new(),
         art_order: VecDeque::new(),
         pending_art: HashSet::new(),
+        failed_art: HashMap::new(),
         queue: Vec::new(),
         current: 0,
         generation: 0,
