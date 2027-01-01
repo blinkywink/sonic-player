@@ -11,6 +11,9 @@ export struct QueueLine { index: int, height: int, gap: int, grouped: bool, trac
 export struct LyricLine { text: string, time: float, y: float, height: float, }
 export struct PlexLibrary { title: string, selected: bool, }
 export struct MenuEntry { label: string, icon: image, danger: bool, }
+export struct SlskItem { index: int, kind: string, title: string, subtitle: string, quality: string, meta: string, cover: image, queued: bool, }
+export struct SlskDownloadItem { title: string, folder: string, state: string, percent: float, detail: string, }
+export struct CoverChoice { index: int, title: string, artist: string, year: string, size: string, art: image, }
 
 export global Palette {
     in property <color> text: #e8eef4;
@@ -708,7 +711,9 @@ export component Sonic inherits Window {
         }
     }
     // App-level context menu. Kinds: 0 album, 1 selected-album track, 2 queue track,
-    // 3 playlist card, 4 search hit. Choices: 0 add to queue, 1 shuffle play, 2 add to playlist / delete.
+    // 3 playlist card, 4 search hit.
+    // Choices: 0 add to queue, 1 shuffle play, 2 add to playlist / delete (for playlist),
+    // 3 find cover (for album) / delete (for track), 4 delete (for album).
     property <bool> menu-open;
     property <length> menu-x;
     property <length> menu-y;
@@ -738,12 +743,44 @@ export component Sonic inherits Window {
             playlist-picker = true;
             return;
         }
+        if menu-kind == 0 && choice == 3 {
+            root.open-cover-picker(menu-key);
+            return;
+        }
+        if (menu-kind == 0 && choice == 4) || ((menu-kind == 1 || menu-kind == 4) && choice == 3) {
+            root.ask-delete(menu-kind, menu-key, menu-index);
+            return;
+        }
         if menu-kind == 0 { root.album-action(menu-key, choice + 1, -1); }
         else if menu-kind == 1 { root.track-action(menu-index, choice + 1, -1); }
         else if menu-kind == 2 { root.queue-track-action(menu-index, choice + 1, -1); }
         else if menu-kind == 4 { root.search-hit-action(menu-key, menu-index, choice + 1, -1); }
     }
     callback search-hit-action(string, int, int, int);
+    // Soulseek / Add music screen (page 5).
+    in-out property <string> slsk-query;
+    in property <int> slsk-kind;
+    in property <bool> slsk-searching;
+    in property <string> slsk-status;
+    in property <[SlskItem]> slsk-results;
+    in property <[SlskDownloadItem]> slsk-downloads;
+    callback slsk-search(string, int);
+    callback slsk-download(int);
+    callback slsk-refresh-downloads;
+    // Delete confirmation for an album or track.
+    in-out property <bool> delete-open;
+    in property <string> delete-title;
+    in property <string> delete-detail;
+    callback ask-delete(int, string, int);
+    callback confirm-delete;
+    // High-res cover picker for an album (updates Plex + local cache).
+    in-out property <bool> cover-picker-open;
+    in property <string> cover-picker-title;
+    in property <bool> cover-picker-loading;
+    in property <string> cover-picker-status;
+    in property <[CoverChoice]> cover-choices;
+    callback open-cover-picker(string);
+    callback pick-cover(int);
     in property <[QueueLine]> sidebar-lines;
     in property <[float]> viz-levels: [0, 0, 0, 0];
     in property <[LyricLine]> lyrics;
@@ -1061,6 +1098,7 @@ export component Sonic inherits Window {
                         }
                         if root.local-count > 0: ComboBox { field-color: Palette.surface; width: 104px; model: ["All music", "Local files"]; current-index <=> root.source-index; selected => { root.filter-local(self.current-index == 1); } }
                         Rectangle { width: 108px; Action { width: 108px; height: 34px; font-size: 13px; label: root.connecting ? "Refreshing…" : "Refresh library"; clicked => { if !root.connecting { root.refresh-library(); } } } }
+                        Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "Add music"; icon: @image-url("icons/plus.svg"); clicked => { root.page = 5; root.slsk-refresh-downloads(); } } }
                     }
                     sort-controls := HorizontalLayout {
                         x: library-controls.stacked ? 0px : parent.width - self.width;
@@ -1984,6 +2022,128 @@ export component Sonic inherits Window {
                     }
                 }
             }
+            // ---- Page 5: Add music (Soulseek via jam server) ----
+            if root.page == 5: VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 24px; padding-top: 32px; padding-bottom: 16px;
+                spacing: 14px;
+                HorizontalLayout {
+                    height: 36px; spacing: 10px;
+                    Action { width: 82px; height: 34px; font-size: 13px; label: "← Home"; clicked => { root.page = 0; } }
+                    Label { text: "Add music"; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
+                    Action { width: 130px; height: 34px; font-size: 12px; label: "Refresh status"; clicked => { root.slsk-refresh-downloads(); } }
+                }
+                HorizontalLayout {
+                    height: 36px; spacing: 10px;
+                    slsk-input := LineEdit {
+                        horizontal-stretch: 1; min-width: 0px; field-color: Palette.surface;
+                        placeholder-text: "Search songs or albums on Soulseek…";
+                        text <=> root.slsk-query;
+                        accepted => { root.slsk-search(self.text, root.slsk-kind); }
+                    }
+                    ComboBox {
+                        field-color: Palette.surface; width: 100px;
+                        model: ["All", "Albums", "Songs"];
+                        current-index: root.slsk-kind;
+                        selected => { root.slsk-search(slsk-input.text, self.current-index); }
+                    }
+                    Action {
+                        width: 92px; height: 34px; active: true; font-size: 13px;
+                        label: root.slsk-searching ? "Searching…" : "Search";
+                        clicked => { if !root.slsk-searching { root.slsk-search(slsk-input.text, root.slsk-kind); } }
+                    }
+                }
+                Text {
+                    text: root.slsk-status != "" ? root.slsk-status : "Prefers 320 kbps MP3 (lossless and other formats convert automatically on the server).";
+                    font-size: 12px; color: Palette.muted; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    vertical-stretch: 1; spacing: 18px;
+                    VerticalLayout {
+                        horizontal-stretch: 3; spacing: 8px;
+                        Label { text: "RESULTS"; font-size: 11px; font-weight: 600; color: Palette.muted; height: 16px; }
+                        if root.slsk-results.length == 0 && !root.slsk-searching: Text {
+                            text: "Search for an artist, album, or song above to see options with cover art.";
+                            font-size: 13px; color: Palette.muted; wrap: word-wrap;
+                        }
+                        ListView {
+                            vertical-stretch: 1;
+                            for item in root.slsk-results: Rectangle {
+                                height: 74px;
+                                Rectangle {
+                                    height: 68px; border-radius: 14px;
+                                    background: Palette.glass; border-width: 1px; border-color: Palette.hairline;
+                                    HorizontalLayout {
+                                        padding: 10px; spacing: 12px;
+                                        Rectangle {
+                                            width: 48px; height: 48px; border-radius: 8px; clip: true; background: Palette.background;
+                                            Artwork { width: parent.width; height: parent.height; source: item.cover; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 8px; height: 18px;
+                                                Label { text: item.title; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
+                                                Rectangle {
+                                                    width: q-lbl.preferred-width + 12px; height: 18px; border-radius: 9px;
+                                                    background: item.quality == "MP3 320" ? #1f6f4a : Palette.selected;
+                                                    q-lbl := Text {
+                                                        x: 6px; width: parent.width - 12px; height: parent.height;
+                                                        text: item.quality; font-size: 10px; font-weight: 600; color: #ffffff;
+                                                        vertical-alignment: center; horizontal-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            Label { text: item.subtitle; font-size: 12px; color: Palette.muted; height: 15px; }
+                                            Label { text: item.meta; font-size: 11px; color: Palette.muted; opacity: 0.85; height: 14px; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center; width: 92px;
+                                            Action {
+                                                width: 92px; height: 32px; font-size: 12px;
+                                                active: !item.queued;
+                                                label: item.queued ? "Queued" : "Download";
+                                                clicked => { if !item.queued { root.slsk-download(item.index); } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 2; min-width: 220px; max-width: 340px; spacing: 8px;
+                        Label { text: "DOWNLOADS"; font-size: 11px; font-weight: 600; color: Palette.muted; height: 16px; }
+                        if root.slsk-downloads.length == 0: Text {
+                            text: "No downloads right now.";
+                            font-size: 12px; color: Palette.muted; wrap: word-wrap;
+                        }
+                        ListView {
+                            vertical-stretch: 1;
+                            for dl in root.slsk-downloads: Rectangle {
+                                height: 64px;
+                                Rectangle {
+                                    height: 58px; border-radius: 12px;
+                                    background: Palette.glass; border-width: 1px; border-color: Palette.hairline;
+                                    VerticalLayout {
+                                        padding: 10px; spacing: 3px;
+                                        Label { text: dl.title; font-size: 12px; font-weight: 600; height: 16px; }
+                                        Label { text: dl.detail; font-size: 11px; color: Palette.muted; height: 14px; }
+                                        Rectangle {
+                                            height: 4px; border-radius: 2px; background: Palette.background;
+                                            Rectangle {
+                                                x: 0; height: 4px; border-radius: 2px;
+                                                width: parent.width * clamp(dl.percent / 100.0, 0.0, 1.0);
+                                                background: Palette.accent;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
             footer := Rectangle {
                 height: 91px;
@@ -2182,6 +2342,99 @@ export component Sonic inherits Window {
             }
         }
     }
+    if root.delete-open: Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000099;
+        TouchArea { clicked => { root.delete-open = false; } }
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.delete-open = false; return accept; }
+                return reject;
+            }
+        }
+        Rectangle {
+            width: 340px; height: 150px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Palette.surface; border-radius: 20px; border-width: 1px; border-color: Palette.hairline;
+            drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 20px; spacing: 8px;
+                Label { text: "Delete from Plex?"; height: 24px; font-size: 17px; font-weight: 700; }
+                Label { text: root.delete-title; height: 18px; font-size: 13px; font-weight: 600; }
+                Text { text: root.delete-detail; font-size: 12px; color: Palette.muted; wrap: word-wrap; }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px; padding-top: 4px; height: 38px;
+                    Action { width: 76px; height: 34px; font-size: 13px; label: "Cancel"; clicked => { root.delete-open = false; } }
+                    Action { width: 76px; height: 34px; font-size: 13px; label: "Delete"; danger: true; clicked => {
+                        root.delete-open = false;
+                        root.confirm-delete();
+                    } }
+                }
+            }
+        }
+    }
+    if root.cover-picker-open: Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: #00000099;
+        TouchArea { clicked => { root.cover-picker-open = false; } }
+        FocusScope {
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.cover-picker-open = false; return accept; }
+                return reject;
+            }
+        }
+        Rectangle {
+            width: min(640px, parent.width - 48px);
+            height: min(500px, parent.height - 64px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Palette.surface; border-radius: 20px; border-width: 1px; border-color: Palette.hairline;
+            drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
+            clip: true;
+            TouchArea { }
+            VerticalLayout {
+                padding: 20px; spacing: 12px;
+                HorizontalLayout {
+                    height: 30px; spacing: 10px;
+                    Label { text: "Find higher-res cover · " + root.cover-picker-title; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
+                    Action { width: 70px; height: 30px; font-size: 12px; label: "Close"; clicked => { root.cover-picker-open = false; } }
+                }
+                if root.cover-picker-status != "": Text { text: root.cover-picker-status; font-size: 12px; color: Palette.muted; wrap: word-wrap; }
+                if root.cover-picker-loading: Label { text: "Searching for high-resolution covers…"; font-size: 13px; color: Palette.muted; height: 24px; }
+                ListView {
+                    vertical-stretch: 1;
+                    for choice in root.cover-choices: Rectangle {
+                        height: 82px;
+                        Rectangle {
+                            height: 76px; border-radius: 12px;
+                            background: cov-hit.has-hover ? Palette.hover : Palette.background;
+                            border-width: 1px; border-color: Palette.hairline;
+                            HorizontalLayout {
+                                padding: 10px; spacing: 12px;
+                                Rectangle {
+                                    width: 56px; height: 56px; border-radius: 8px; clip: true; background: Palette.surface;
+                                    Artwork { width: parent.width; height: parent.height; source: choice.art; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                    Label { text: choice.title; font-size: 13px; font-weight: 600; height: 18px; }
+                                    Label { text: choice.artist + (choice.year == "" ? "" : " · " + choice.year); font-size: 12px; color: Palette.muted; height: 16px; }
+                                    Label { text: choice.size; font-size: 11px; color: Palette.muted; height: 14px; }
+                                }
+                                VerticalLayout {
+                                    alignment: center; width: 96px;
+                                    Action { width: 96px; height: 32px; font-size: 12px; active: true; label: "Use cover"; clicked => { root.pick-cover(choice.index); } }
+                                }
+                            }
+                            cov-hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick-cover(choice.index); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Sonic's own right-click menu (album, track, queue, search hit, playlist card).
     if root.menu-open: Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
@@ -2201,6 +2454,21 @@ export component Sonic inherits Window {
             property <bool> plain: root.menu-kind == 3;
             property <[MenuEntry]> entries: self.plain
                 ? [{ label: "Add to queue" }, { label: "Shuffle play" }, { label: "Delete", danger: true }]
+                : root.menu-kind == 0
+                ? [
+                    { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
+                    { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
+                    { label: "Add to playlist", icon: @image-url("icons/menu-add-playlist.svg") },
+                    { label: "Find cover…", icon: @image-url("icons/grid.svg") },
+                    { label: "Delete", danger: true },
+                ]
+                : (root.menu-kind == 1 || root.menu-kind == 4)
+                ? [
+                    { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
+                    { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
+                    { label: "Add to playlist", icon: @image-url("icons/menu-add-playlist.svg") },
+                    { label: "Delete", danger: true },
+                ]
                 : [
                     { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
                     { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },

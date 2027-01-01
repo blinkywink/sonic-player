@@ -1,15 +1,26 @@
-# Sonic listen-along relay: a tiny, always-on service (about 15 MB of memory).
+# Sonic listen-along & music hub relay: a tiny, always-on service.
 # docker compose -f compose.yml up -d   (restarts by itself, including after reboots)
+# Connects directly to slskd on the same machine (tries 127.0.0.1:5030, slskd:5030,
+# and host.docker.internal:5030 automatically; override with SLSKD_URL if needed).
 services:
   jam:
     image: python:3.13-alpine
     container_name: sonic-jam
     restart: unless-stopped
     command: ["python", "-u", "/app/relay.py"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       JAM_PORT: "8790"
+      # Optional: restrict Soulseek & cover hub endpoints to specific Plex account IDs (comma-separated).
+      # HUB_ALLOWED_ACCOUNTS: ""
+      # Optional: if slskd requires login or an API key, set them here:
+      # SLSKD_URL: "http://host.docker.internal:5030"
+      # SLSKD_API_KEY: ""
+      # SLSKD_USERNAME: ""
+      # SLSKD_PASSWORD: ""
     ports:
       - "0.0.0.0:8790:8790"
     volumes:
       - ./relay.py:/app/relay.py:ro
-    mem_limit: 64m
+    mem_limit: 96m

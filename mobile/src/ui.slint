@@ -7,6 +7,9 @@ export struct QueueItem { title: string, artist: string, art: image, current: bo
 export struct LibraryItem { title: string, selected: bool, }
 export struct JamMember { name: string, avatar: image, has-avatar: bool, me: bool, }
 export struct LyricItem { text: string, time: float, y: float, height: float, }
+export struct SlskItem { index: int, kind: string, title: string, subtitle: string, quality: string, meta: string, cover: image, queued: bool, }
+export struct SlskDownloadItem { title: string, detail: string, percent: float, }
+export struct CoverChoice { index: int, title: string, artist: string, year: string, size: string, art: image, }
 
 global Theme {
     out property <color> background: #0f172a;
@@ -308,9 +311,33 @@ export component MobileApp inherits Window {
     callback use-cover-as-avatar(string);
     // A short confirmation shown above the mini player.
     in-out property <string> toast;
-    // Album whose hold menu is open ("" = closed).
-    property <string> menu-key;
-    property <string> menu-title;
+    // Album whose hold / 3-dot menu is open ("" = closed).
+    in-out property <string> menu-key;
+    in-out property <string> menu-title;
+    in property <string> open-album-key;
+    // Soulseek / Add music screen (screen 5).
+    in-out property <string> slsk-query;
+    in property <int> slsk-kind;
+    in property <bool> slsk-searching;
+    in property <string> slsk-status;
+    in property <[SlskItem]> slsk-results;
+    in property <[SlskDownloadItem]> slsk-downloads;
+    callback slsk-search(string, int);
+    callback slsk-download(int);
+    callback slsk-refresh-downloads;
+    // Delete album confirmation.
+    in-out property <bool> delete-open;
+    in property <string> delete-title;
+    callback ask-delete-album(string);
+    callback confirm-delete;
+    // High-res cover picker for an album.
+    in-out property <bool> cover-picker-open;
+    in property <string> cover-picker-title;
+    in property <bool> cover-picker-loading;
+    in property <string> cover-picker-status;
+    in property <[CoverChoice]> cover-choices;
+    callback open-cover-picker(string);
+    callback pick-cover(int);
     callback set-columns(int);
     callback set-eq(int);
     callback toggle-normalizer;
@@ -343,9 +370,9 @@ export component MobileApp inherits Window {
     library := Rectangle {
         y: 0; height: parent.height - root.content-bottom;
         visible: root.screen == 0 || (root.screen == 1 && root.back-drag > 0px);
-        // Search
+        // Search + small + button to add music from Soulseek.
         Rectangle {
-            x: 16px; y: root.top-inset + 6px; width: parent.width - 32px; height: 40px;
+            x: 16px; y: root.top-inset + 6px; width: parent.width - 32px - 48px; height: 40px;
             border-radius: 12px; background: Theme.surface;
             Icon { x: 12px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; source: @image-url("icons/search.svg"); colorize: Theme.muted; }
             search-input := TextInput {
@@ -363,6 +390,12 @@ export component MobileApp inherits Window {
                 label: "Clear search"; icon: @image-url("icons/close.svg"); icon-size: 14px;
                 clicked => { search-input.text = ""; search-input.clear-focus(); root.search(""); }
             }
+        }
+        RoundButton {
+            x: parent.width - 16px - 40px; y: root.top-inset + 6px; width: 40px; height: 40px;
+            background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+            label: "Add music"; icon: @image-url("icons/plus.svg"); icon-size: 20px;
+            clicked => { search-input.clear-focus(); root.screen = 5; root.slsk-refresh-downloads(); }
         }
         if root.albums.length == 0: Text {
             x: 24px; y: root.top-inset + 72px; width: parent.width - 48px;
@@ -521,6 +554,13 @@ export component MobileApp inherits Window {
             background: Theme.glass; border-width: 1px; border-color: Theme.hairline;
             label: "Back to Library"; icon: @image-url("icons/chevron-left.svg"); icon-size: 22px;
             clicked => { root.screen = 0; }
+        }
+        // 3-dot album menu button.
+        RoundButton {
+            x: parent.width - 54px; y: root.top-inset + 4px; width: 40px; height: 40px;
+            background: Theme.glass; border-width: 1px; border-color: Theme.hairline;
+            label: "Album options"; icon: @image-url("icons/more.svg"); icon-size: 20px;
+            clicked => { root.menu-key = root.open-album-key; root.menu-title = root.album-title; }
         }
         // Edge swipe: the page follows your finger; a short swipe (60 px) goes back.
         TouchArea {
@@ -819,6 +859,112 @@ export component MobileApp inherits Window {
         for target in [0, 4, 2, 3]: TouchArea { clicked => { root.screen = target; } }
     }
 
+    // ---- Add music (Soulseek via jam server) ----
+    if root.screen == 5: Rectangle {
+        y: 0; height: parent.height - root.content-bottom;
+        background: Theme.background;
+        HorizontalLayout {
+            x: 14px; y: root.top-inset + 4px; width: parent.width - 28px; height: 40px; spacing: 10px;
+            RoundButton {
+                width: 40px; height: 40px;
+                background: Theme.glass; border-width: 1px; border-color: Theme.hairline;
+                label: "Back to Library"; icon: @image-url("icons/chevron-left.svg"); icon-size: 22px;
+                clicked => { root.screen = 0; }
+            }
+            Label { text: "Add music"; font-size: 20px; font-weight: 800; horizontal-stretch: 1; }
+            RoundButton {
+                width: 40px; height: 40px;
+                background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+                label: "Home"; icon: @image-url("icons/home.svg"); icon-size: 18px;
+                clicked => { root.screen = 0; }
+            }
+        }
+        Rectangle {
+            x: 16px; y: root.top-inset + 54px; width: parent.width - 32px - 80px; height: 40px;
+            border-radius: 12px; background: Theme.surface;
+            Icon { x: 12px; y: (parent.height - self.height) / 2; width: 18px; height: 18px; source: @image-url("icons/search.svg"); colorize: Theme.muted; }
+            slsk-input := TextInput {
+                x: 40px; width: parent.width - 52px; height: parent.height;
+                vertical-alignment: center; color: Theme.text; font-size: 15px; single-line: true;
+                text <=> root.slsk-query;
+                accepted => { self.clear-focus(); root.slsk-search(self.text, root.slsk-kind); }
+            }
+            if slsk-input.text == "": Text {
+                x: 40px; height: parent.height; vertical-alignment: center;
+                text: "Search Soulseek…"; color: Theme.muted; font-size: 15px;
+            }
+        }
+        Rectangle {
+            x: parent.width - 16px - 72px; y: root.top-inset + 54px; width: 72px; height: 40px;
+            border-radius: 12px; background: Theme.accent;
+            Label { width: parent.width; height: parent.height; text: root.slsk-searching ? "…" : "Search"; font-size: 14px; font-weight: 700; color: white; horizontal-alignment: center; }
+            TouchArea { clicked => { if !root.slsk-searching { slsk-input.clear-focus(); root.slsk-search(slsk-input.text, root.slsk-kind); } } }
+        }
+        HorizontalLayout {
+            x: 16px; y: root.top-inset + 102px; width: parent.width - 32px; height: 34px; spacing: 8px;
+            for label[idx] in ["All", "Albums", "Songs"]: Rectangle {
+                border-radius: 17px;
+                background: root.slsk-kind == idx ? Theme.selected : Theme.surface;
+                border-width: 1px; border-color: Theme.hairline;
+                Label { width: parent.width; height: parent.height; text: label; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+                TouchArea { clicked => { root.slsk-search(slsk-input.text, idx); } }
+            }
+        }
+        Flickable {
+            y: root.top-inset + 144px; height: parent.height - (root.top-inset + 144px);
+            content-height: slsk-body.preferred-height;
+            slsk-body := VerticalLayout {
+                width: parent.width;
+                padding-left: 16px; padding-right: 16px; padding-bottom: 20px; spacing: 10px;
+                Text {
+                    text: root.slsk-status != "" ? root.slsk-status : "Prefers 320 kbps MP3 (lossless converts on the server).";
+                    font-size: 12px; color: Theme.muted; wrap: word-wrap;
+                }
+                for item in root.slsk-results: Rectangle {
+                    height: 68px; border-radius: 14px;
+                    background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+                    HorizontalLayout {
+                        padding: 10px; spacing: 10px;
+                        Cover { width: 48px; height: 48px; art: item.cover; radius: 8px; }
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center; spacing: 2px;
+                            Label { text: item.title; font-size: 14px; font-weight: 700; height: 18px; }
+                            Label { text: item.subtitle; font-size: 12px; color: Theme.muted; height: 15px; }
+                            Label { text: item.quality + " · " + item.meta; font-size: 11px; color: Theme.accent-text; height: 14px; }
+                        }
+                        VerticalLayout {
+                            alignment: center; width: 62px;
+                            Rectangle {
+                                width: 62px; height: 34px; border-radius: 17px;
+                                background: item.queued ? Theme.raised : Theme.accent;
+                                Label { width: parent.width; height: parent.height; text: item.queued ? "Added" : "Get"; font-size: 13px; font-weight: 700; color: white; horizontal-alignment: center; }
+                                TouchArea { clicked => { if !item.queued { root.slsk-download(item.index); } } }
+                            }
+                        }
+                    }
+                }
+                if root.slsk-downloads.length > 0: Label { text: "DOWNLOADS"; font-size: 11px; font-weight: 700; color: Theme.muted; height: 22px; }
+                for dl in root.slsk-downloads: Rectangle {
+                    height: 54px; border-radius: 12px;
+                    background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+                    VerticalLayout {
+                        padding: 10px; spacing: 3px;
+                        Label { text: dl.title; font-size: 13px; font-weight: 600; height: 16px; }
+                        Label { text: dl.detail; font-size: 11px; color: Theme.muted; height: 13px; }
+                        Rectangle {
+                            height: 4px; border-radius: 2px; background: Theme.background;
+                            Rectangle {
+                                x: 0; height: 4px; border-radius: 2px;
+                                width: parent.width * clamp(dl.percent / 100.0, 0.0, 1.0);
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- Tab bar: a floating glass capsule, icons only ----
     Rectangle {
         x: 14px; width: parent.width - 28px; height: 58px;
@@ -833,7 +979,7 @@ export component MobileApp inherits Window {
                 { label: "Queue", icon: @image-url("icons/queue.svg"), screen: 2 },
                 { label: "Settings", icon: @image-url("icons/settings.svg"), screen: 3 },
             ]: tab-cell := Rectangle {
-                property <bool> active: entry.screen == 0 ? root.screen <= 1 : root.screen == entry.screen;
+                property <bool> active: entry.screen == 0 ? (root.screen <= 1 || root.screen == 5) : root.screen == entry.screen;
                 border-radius: self.height / 2;
                 background: self.active ? Theme.selected : transparent;
                 animate background { duration: 150ms; }
@@ -849,12 +995,12 @@ export component MobileApp inherits Window {
         }
     }
 
-    // ---- Album menu (hold an album) ----
+    // ---- Album menu (hold an album or tap ⋯ inside an album) ----
     if root.menu-key != "": Rectangle {
         background: #00000099;
         TouchArea { clicked => { root.menu-key = ""; } }
         Rectangle {
-            x: 12px; width: parent.width - 24px; height: 232px;
+            x: 12px; width: parent.width - 24px; height: 344px;
             y: parent.height - self.height - max(root.bottom-inset, 12px) - 8px;
             border-radius: 22px; background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
             TouchArea { }
@@ -866,10 +1012,88 @@ export component MobileApp inherits Window {
                     clicked => { root.add-album-to-queue(root.menu-key); root.menu-key = ""; }
                 }
                 Pill {
+                    label: "Find higher-res cover";
+                    clicked => { let k = root.menu-key; root.menu-key = ""; root.open-cover-picker(k); }
+                }
+                Pill {
                     label: "Use as my picture";
                     clicked => { root.use-cover-as-avatar(root.menu-key); root.menu-key = ""; }
                 }
+                Rectangle {
+                    height: 46px; border-radius: 23px; background: Theme.danger;
+                    Label { width: parent.width; height: parent.height; text: "Delete album"; font-size: 16px; font-weight: 700; color: white; horizontal-alignment: center; }
+                    TouchArea { clicked => { let k = root.menu-key; root.menu-key = ""; root.ask-delete-album(k); } }
+                }
                 Pill { label: "Cancel"; clicked => { root.menu-key = ""; } }
+            }
+        }
+    }
+
+    // ---- Delete confirmation dialog ----
+    if root.delete-open: Rectangle {
+        background: #000000aa;
+        TouchArea { clicked => { root.delete-open = false; } }
+        Rectangle {
+            x: 24px; width: parent.width - 48px; height: 184px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 22px; background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+            TouchArea { }
+            VerticalLayout {
+                padding: 20px; spacing: 10px;
+                Label { text: "Delete from Plex?"; font-size: 18px; font-weight: 800; height: 24px; horizontal-alignment: center; }
+                Label { text: root.delete-title; font-size: 14px; font-weight: 600; color: Theme.text; height: 20px; horizontal-alignment: center; }
+                Text { text: "This permanently removes the album and its files from Plex."; font-size: 12px; color: Theme.muted; wrap: word-wrap; horizontal-alignment: center; }
+                HorizontalLayout {
+                    spacing: 10px; height: 44px;
+                    Pill { label: "Cancel"; clicked => { root.delete-open = false; } }
+                    Rectangle {
+                        horizontal-stretch: 1; height: 44px; border-radius: 22px; background: Theme.danger;
+                        Label { width: parent.width; height: parent.height; text: "Delete"; font-size: 15px; font-weight: 700; color: white; horizontal-alignment: center; }
+                        TouchArea { clicked => { root.delete-open = false; root.confirm-delete(); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Cover picker sheet ----
+    if root.cover-picker-open: Rectangle {
+        background: #000000aa;
+        TouchArea { clicked => { root.cover-picker-open = false; } }
+        Rectangle {
+            x: 12px; width: parent.width - 24px; height: min(parent.height * 0.72, 520px);
+            y: (parent.height - self.height) / 2;
+            border-radius: 22px; background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
+            clip: true;
+            TouchArea { }
+            VerticalLayout {
+                padding: 16px; spacing: 10px;
+                HorizontalLayout {
+                    height: 30px; spacing: 8px;
+                    Label { text: "Cover · " + root.cover-picker-title; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
+                    RoundButton { width: 30px; height: 30px; label: "Close"; icon: @image-url("icons/close.svg"); icon-size: 14px; clicked => { root.cover-picker-open = false; } }
+                }
+                if root.cover-picker-status != "": Text { text: root.cover-picker-status; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                if root.cover-picker-loading: Label { text: "Searching high-res covers…"; font-size: 13px; color: Theme.muted; height: 22px; }
+                ListView {
+                    vertical-stretch: 1;
+                    for choice in root.cover-choices: Rectangle {
+                        height: 76px;
+                        Rectangle {
+                            height: 70px; border-radius: 12px; background: Theme.background;
+                            HorizontalLayout {
+                                padding: 8px; spacing: 10px;
+                                Cover { width: 54px; height: 54px; art: choice.art; radius: 8px; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                    Label { text: choice.title; font-size: 14px; font-weight: 600; height: 18px; }
+                                    Label { text: choice.artist + " · " + choice.size; font-size: 12px; color: Theme.muted; height: 15px; }
+                                }
+                            }
+                            TouchArea { clicked => { root.pick-cover(choice.index); } }
+                        }
+                    }
+                }
             }
         }
     }

@@ -965,6 +965,79 @@ impl Plex {
             .context("Plex gave this track no playable file")?;
         self.send(&part.key, |request| request.timeout(Duration::from_secs(120)))
     }
+
+    /// Permanently deletes an album or track from Plex (requires "Allow media deletion"
+    /// and a writable music folder on the Plex server).
+    pub fn delete_item(&self, rating_key: &str) -> Result<()> {
+        let server = self.server();
+        let url = server.join(&format!("/library/metadata/{rating_key}"))?;
+        if url.origin() != server.origin() {
+            bail!("Unexpected Plex resource origin");
+        }
+        let response = headers(self.http.delete(url), &self.account.client_id)
+            .header("X-Plex-Token", &self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .context("Couldn't reach Plex to delete this item")?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            bail!("Plex refused to delete this. Make sure 'Allow media deletion' is enabled in Plex Settings → Library and the folder is writable.");
+        }
+        response.error_for_status()?;
+        Ok(())
+    }
+
+    /// Uploads a new high-res album cover to Plex by downloading `cover_url` and
+    /// sending the raw bytes (falling back to Plex's URL parameter if needed).
+    pub fn set_poster(&self, rating_key: &str, cover_url: &str) -> Result<Vec<u8>> {
+        let bytes = self
+            .http
+            .get(cover_url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .context("Couldn't download the new cover")?
+            .error_for_status()?
+            .bytes()
+            .context("Couldn't read the new cover")?
+            .to_vec();
+        let server = self.server();
+        let url = server.join(&format!("/library/metadata/{rating_key}/posters"))?;
+        if url.origin() != server.origin() {
+            bail!("Unexpected Plex resource origin");
+        }
+        let uploaded = headers(self.http.post(url.clone()), &self.account.client_id)
+            .header("X-Plex-Token", &self.token)
+            .header("Content-Type", "image/jpeg")
+            .body(bytes.clone())
+            .timeout(Duration::from_secs(20))
+            .send();
+        match uploaded {
+            Ok(resp) if resp.status().is_success() => return Ok(bytes),
+            _ => {
+                // Fallback: let Plex fetch the URL directly.
+                headers(self.http.post(url), &self.account.client_id)
+                    .header("X-Plex-Token", &self.token)
+                    .query(&[("url", cover_url)])
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .context("Couldn't update the cover on Plex")?
+                    .error_for_status()
+                    .context("Plex rejected the new cover")?;
+                Ok(bytes)
+            }
+        }
+    }
+
+    /// Asks Plex to scan the chosen music libraries (for example after a download finishes).
+    pub fn refresh_sections(&self, wanted: &[String]) {
+        let sections = self.chosen_sections(wanted);
+        for section in sections {
+            if let Ok(req) = self.request(&format!("/library/sections/{section}/refresh")) {
+                let _ = req.timeout(Duration::from_secs(5)).send();
+            }
+        }
+    }
 }
 
 fn url_query(id: &str, code: &str) -> String {

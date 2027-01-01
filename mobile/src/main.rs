@@ -40,6 +40,9 @@ mod ios {
     }
 }
 #[allow(dead_code)] // Shared with the desktop app, which uses more of it.
+#[path = "../../native/src/hub.rs"]
+mod hub;
+#[allow(dead_code)] // Shared with the desktop app, which uses more of it.
 #[path = "../../native/src/jam.rs"]
 mod jam;
 #[path = "../../native/src/lastfm.rs"]
@@ -81,9 +84,9 @@ use std::{
 
 slint::include_modules!();
 
-/// Covers are shown at most ~170 pt wide (about 510 px on a 3x screen); 360 px keeps
-/// them sharp enough while keeping memory small.
-const COVER_SIZE: u32 = 360;
+/// Covers are shown at most ~170 pt wide (about 510 px on a 3x screen); 640 px keeps
+/// them crisp on every phone screen while keeping cache sizes reasonable.
+const COVER_SIZE: u32 = 640;
 /// Decoded covers kept in memory (about half a MB each); older ones are dropped
 /// and reloaded from disk. A screenful at 2 per row is a dozen, so this still
 /// covers a lot of scrolling back and forth.
@@ -125,6 +128,17 @@ enum Event {
     FmUnsent(Vec<Scrobble>, Option<String>),
     /// Listen along: the jam changed, or its connection did.
     Jam(jam::Message),
+    /// Soulseek / Add music screen.
+    SlskSearch(u64, Result<Vec<hub::SlskResult>>),
+    SlskCover(u64, usize, Option<Art>),
+    SlskDownloadDone(usize, Result<()>),
+    SlskDownloads(Result<Vec<hub::SlskDownload>>),
+    /// Album deletion result.
+    Deleted(String, Result<()>),
+    /// High-res cover picker.
+    CoversFound(u64, Result<Vec<hub::CoverCandidate>>),
+    CoverPreview(u64, usize, Option<Art>),
+    CoverApplied(String, Result<Vec<u8>>),
 }
 
 /// A command from the lock screen, Control Center, headphones or car.
@@ -425,6 +439,21 @@ struct App {
     /// burst of changes is written to disk once instead of once per change.
     tracks_dirty: Option<Instant>,
     lyrics_dirty: Option<Instant>,
+    /// Soulseek / Add music screen state.
+    slsk_gen: u64,
+    slsk_items: Vec<hub::SlskResult>,
+    slsk_poll_at: Instant,
+    slsk_had_downloads: bool,
+    slsk_last_screen: i32,
+    slsk_model: Rc<VecModel<SlskItem>>,
+    slsk_dl_model: Rc<VecModel<SlskDownloadItem>>,
+    /// Delete confirmation target (album rating key).
+    pending_delete: Option<String>,
+    /// Cover picker state.
+    cover_picker_gen: u64,
+    cover_picker_album: String,
+    cover_choices: Vec<hub::CoverCandidate>,
+    cover_model: Rc<VecModel<CoverChoice>>,
 }
 
 impl App {
@@ -495,6 +524,24 @@ impl App {
     }
 
     /// Connects to the jam relay (watching who's listening) once Plex is up.
+    fn hub_candidates(&self) -> Vec<String> {
+        jam::candidates(self.plex.as_ref().map(Plex::server), &self.settings.jam_server)
+    }
+
+    fn poll_slsk_downloads(&mut self) {
+        self.slsk_poll_at = Instant::now();
+        let Some(plex) = self.plex.clone() else { return };
+        let candidates = self.hub_candidates();
+        if candidates.is_empty() {
+            return;
+        }
+        let token = plex.account_token();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::SlskDownloads(hub::downloads(&candidates, &token)));
+        });
+    }
+
     fn start_jam(&mut self) {
         let Some(plex) = &self.plex else { return };
         if self.jam.is_some() {
@@ -853,6 +900,7 @@ impl App {
             return;
         };
         self.open_album = key.to_owned();
+        ui.set_open_album_key(key.into());
         ui.set_album_title(album.title.as_str().into());
         ui.set_album_artist(album.parent_title.as_str().into());
         ui.set_album_year(if album.year > 0 { album.year.to_string().into() } else { "".into() });
@@ -1684,6 +1732,194 @@ impl App {
                 }
                 self.jam_snapshot = Some((snapshot, received));
             }
+            Event::SlskSearch(generation, result) if generation == self.slsk_gen => {
+                ui.set_slsk_searching(false);
+                match result {
+                    Ok(items) => {
+                        let count = items.len();
+                        self.slsk_items = items;
+                        let rows: Vec<SlskItem> = self
+                            .slsk_items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, item)| {
+                                let subtitle = if item.kind == "album" {
+                                    format!("{} · Album", item.artist)
+                                } else {
+                                    [item.artist.as_str(), item.album.as_str()]
+                                        .into_iter()
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" · ")
+                                };
+                                let meta = if item.kind == "album" {
+                                    format!("{} tracks · {}", item.track_count, hub::format_size(item.size))
+                                } else {
+                                    hub::format_size(item.size)
+                                };
+                                SlskItem {
+                                    index: i as i32,
+                                    kind: item.kind.as_str().into(),
+                                    title: item.title.as_str().into(),
+                                    subtitle: subtitle.into(),
+                                    quality: item.quality.as_str().into(),
+                                    meta: meta.into(),
+                                    cover: Image::default(),
+                                    queued: false,
+                                }
+                            })
+                            .collect();
+                        self.slsk_model.set_vec(rows);
+                        ui.set_slsk_status(
+                            if count == 0 {
+                                "No matches found on Soulseek.".into()
+                            } else {
+                                format!("{count} result{} (320 kbps MP3 preferred).", if count == 1 { "" } else { "s" }).into()
+                            },
+                        );
+                        for (i, item) in self.slsk_items.iter().enumerate() {
+                            if !item.cover.is_empty() {
+                                let (url, tx) = (item.cover.clone(), self.tx.clone());
+                                thread::spawn(move || {
+                                    let art = hub::fetch_image_bytes(&url)
+                                        .and_then(|bytes| decode(&bytes, 144));
+                                    let _ = tx.send(Event::SlskCover(generation, i, art));
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => ui.set_slsk_status(err.to_string().into()),
+                }
+            }
+            Event::SlskSearch(..) => {}
+            Event::SlskCover(generation, index, art) if generation == self.slsk_gen => {
+                if let Some(art) = art
+                    && let Some(mut row) = self.slsk_model.row_data(index)
+                {
+                    row.cover = Image::from_rgba8(art);
+                    self.slsk_model.set_row_data(index, row);
+                }
+            }
+            Event::SlskCover(..) => {}
+            Event::SlskDownloadDone(index, result) => match result {
+                Ok(()) => {
+                    self.slsk_had_downloads = true;
+                    if let Some(mut row) = self.slsk_model.row_data(index) {
+                        row.queued = true;
+                        self.slsk_model.set_row_data(index, row);
+                    }
+                    ui.set_toast("Queued on Soulseek!".into());
+                    self.poll_slsk_downloads();
+                }
+                Err(err) => ui.set_slsk_status(format!("Download failed: {err}").into()),
+            },
+            Event::SlskDownloads(result) => {
+                if let Ok(list) = result {
+                    let rows: Vec<SlskDownloadItem> = list
+                        .into_iter()
+                        .map(|dl| {
+                            let label = if dl.state.to_lowercase().contains("succeeded") {
+                                "Done"
+                            } else if dl.state.to_lowercase().contains("inprogress") {
+                                "Downloading"
+                            } else if dl.state.to_lowercase().contains("queued") {
+                                "Queued"
+                            } else if dl.state.to_lowercase().contains("errored") || dl.state.to_lowercase().contains("rejected") {
+                                "Failed"
+                            } else {
+                                "Waiting"
+                            };
+                            SlskDownloadItem {
+                                title: dl.title.into(),
+                                detail: format!("{label} · {:.0}%", dl.percent).into(),
+                                percent: dl.percent,
+                            }
+                        })
+                        .collect();
+                    self.slsk_dl_model.set_vec(rows);
+                }
+            }
+            Event::Deleted(album_key, result) => match result {
+                Ok(()) => {
+                    self.albums.retain(|a| a.rating_key != album_key);
+                    self.tracks.remove(&album_key);
+                    self.art.remove(&album_key);
+                    self.art_order.retain(|k| k != &album_key);
+                    if let Some(file) = cover_file(&album_key) {
+                        let _ = std::fs::remove_file(file);
+                    }
+                    if self.open_album == album_key {
+                        self.open_album.clear();
+                        ui.set_screen(0);
+                    }
+                    self.publish_albums(ui);
+                    ui.set_toast("Album deleted from Plex".into());
+                }
+                Err(err) => ui.set_toast(format!("Delete failed: {err}").into()),
+            },
+            Event::CoversFound(generation, result) if generation == self.cover_picker_gen => {
+                ui.set_cover_picker_loading(false);
+                match result {
+                    Ok(choices) => {
+                        let count = choices.len();
+                        self.cover_choices = choices;
+                        let rows: Vec<CoverChoice> = self
+                            .cover_choices
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| CoverChoice {
+                                index: i as i32,
+                                title: c.title.as_str().into(),
+                                artist: c.artist.as_str().into(),
+                                year: c.year.as_str().into(),
+                                size: format!("{} × {}", c.size, c.size).into(),
+                                art: Image::default(),
+                            })
+                            .collect();
+                        self.cover_model.set_vec(rows);
+                        ui.set_cover_picker_status(
+                            if count == 0 {
+                                "No covers found.".into()
+                            } else {
+                                "Tap a cover to upload it to Plex.".into()
+                            },
+                        );
+                        for (i, c) in self.cover_choices.iter().enumerate() {
+                            let url = if c.preview.is_empty() { c.url.clone() } else { c.preview.clone() };
+                            let tx = self.tx.clone();
+                            thread::spawn(move || {
+                                let art = hub::fetch_image_bytes(&url)
+                                    .and_then(|bytes| decode(&bytes, 144));
+                                let _ = tx.send(Event::CoverPreview(generation, i, art));
+                            });
+                        }
+                    }
+                    Err(err) => ui.set_cover_picker_status(err.to_string().into()),
+                }
+            }
+            Event::CoversFound(..) => {}
+            Event::CoverPreview(generation, index, art) if generation == self.cover_picker_gen => {
+                if let Some(art) = art
+                    && let Some(mut row) = self.cover_model.row_data(index)
+                {
+                    row.art = Image::from_rgba8(art);
+                    self.cover_model.set_row_data(index, row);
+                }
+            }
+            Event::CoverPreview(..) => {}
+            Event::CoverApplied(album_key, result) => match result {
+                Ok(bytes) => {
+                    write_bytes(cover_file(&album_key), &bytes);
+                    self.failed_art.remove(&album_key);
+                    let size = cover_px(self.settings.columns);
+                    if let Some(art) = decode(&bytes, size) {
+                        self.store_art(ui, album_key, art);
+                    }
+                    ui.set_cover_picker_open(false);
+                    ui.set_toast("Updated cover on Plex!".into());
+                }
+                Err(err) => ui.set_cover_picker_status(format!("Failed: {err}").into()),
+            }
             Event::Next(generation, key, result) if generation == self.generation => {
                 let Some((wanted, queued)) = &mut self.next else { return };
                 if *wanted != key || *queued {
@@ -2035,7 +2271,13 @@ fn main() -> Result<()> {
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();
     let album_model = Rc::new(VecModel::default());
+    let slsk_model = Rc::new(VecModel::default());
+    let slsk_dl_model = Rc::new(VecModel::default());
+    let cover_model = Rc::new(VecModel::default());
     ui.set_albums(ModelRc::from(album_model.clone()));
+    ui.set_slsk_results(ModelRc::from(slsk_model.clone()));
+    ui.set_slsk_downloads(ModelRc::from(slsk_dl_model.clone()));
+    ui.set_cover_choices(ModelRc::from(cover_model.clone()));
     let settings: Settings = read_json(data_path("mobile.json")).unwrap_or_default();
     let app = Rc::new(RefCell::new(App {
         tx: tx.clone(),
@@ -2105,6 +2347,18 @@ fn main() -> Result<()> {
         cancel: Arc::new(AtomicBool::new(false)),
         tracks_dirty: None,
         lyrics_dirty: None,
+        slsk_gen: 0,
+        slsk_items: Vec::new(),
+        slsk_poll_at: Instant::now() - Duration::from_secs(10),
+        slsk_had_downloads: false,
+        slsk_last_screen: 0,
+        slsk_model,
+        slsk_dl_model,
+        pending_delete: None,
+        cover_picker_gen: 0,
+        cover_picker_album: String::new(),
+        cover_choices: Vec::new(),
+        cover_model,
     }));
     {
         let mut app = app.borrow_mut();
@@ -2414,6 +2668,114 @@ fn main() -> Result<()> {
         let Some(key) = app.queue.get(app.current).map(|track| track.parent_rating_key.clone()) else { return };
         app.open_album(&ui, &key);
     });
+    on!(on_slsk_search, |app, ui, query, kind| {
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let Some(plex) = app.plex.clone() else {
+            ui.set_slsk_status("Sign in to Plex first.".into());
+            return;
+        };
+        let candidates = app.hub_candidates();
+        if candidates.is_empty() {
+            ui.set_slsk_status("Set your jam server address in Settings first.".into());
+            return;
+        }
+        app.slsk_gen += 1;
+        let generation = app.slsk_gen;
+        let kind_str = match kind {
+            1 => "album",
+            2 => "track",
+            _ => "all",
+        };
+        ui.set_slsk_kind(kind);
+        ui.set_slsk_searching(true);
+        ui.set_slsk_status("Searching Soulseek…".into());
+        let token = plex.account_token();
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            let result = hub::search(&candidates, &token, &query, kind_str);
+            let _ = tx.send(Event::SlskSearch(generation, result));
+        });
+    });
+    on!(on_slsk_download, |app, ui, index| {
+        let Some(item) = app.slsk_items.get(index as usize).cloned() else { return };
+        let Some(plex) = app.plex.clone() else {
+            ui.set_slsk_status("Sign in to Plex first.".into());
+            return;
+        };
+        let candidates = app.hub_candidates();
+        let token = plex.account_token();
+        let tx = app.tx.clone();
+        let idx = index as usize;
+        thread::spawn(move || {
+            let result = hub::download(&candidates, &token, &item.username, &item.files);
+            let _ = tx.send(Event::SlskDownloadDone(idx, result));
+        });
+    });
+    on!(on_slsk_refresh_downloads, |app, _ui| {
+        app.poll_slsk_downloads();
+    });
+    on!(on_ask_delete_album, |app, ui, key| {
+        let Some(album) = app.albums.iter().find(|a| a.rating_key == key.as_str()).cloned() else { return };
+        if album.local_path.is_some() {
+            ui.set_toast("Local files can't be deleted here".into());
+            return;
+        }
+        app.pending_delete = Some(album.rating_key);
+        ui.set_delete_title(album.title.into());
+        ui.set_delete_open(true);
+    });
+    on!(on_confirm_delete, |app, ui| {
+        let Some(album_key) = app.pending_delete.take() else { return };
+        let Some(plex) = app.plex.clone() else {
+            ui.set_toast("Sign in to Plex first".into());
+            return;
+        };
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            let result = plex.delete_item(&album_key);
+            let _ = tx.send(Event::Deleted(album_key, result));
+        });
+    });
+    on!(on_open_cover_picker, |app, ui, key| {
+        let Some(album) = app.albums.iter().find(|a| a.rating_key == key.as_str()).cloned() else { return };
+        if album.local_path.is_some() {
+            ui.set_toast("Cover replacement is for Plex albums".into());
+            return;
+        }
+        let token = app.plex.as_ref().map(Plex::account_token).unwrap_or_default();
+        let candidates = app.hub_candidates();
+        app.cover_picker_gen += 1;
+        let generation = app.cover_picker_gen;
+        app.cover_picker_album = album.rating_key;
+        app.cover_choices.clear();
+        app.cover_model.set_vec(Vec::new());
+        ui.set_cover_picker_title(album.title.as_str().into());
+        ui.set_cover_picker_status("".into());
+        ui.set_cover_picker_loading(true);
+        ui.set_cover_picker_open(true);
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            let result = hub::search_covers(&candidates, &token, &album.parent_title, &album.title);
+            let _ = tx.send(Event::CoversFound(generation, result));
+        });
+    });
+    on!(on_pick_cover, |app, ui, index| {
+        let Some(choice) = app.cover_choices.get(index as usize).cloned() else { return };
+        let Some(plex) = app.plex.clone() else {
+            ui.set_cover_picker_status("Sign in to Plex first.".into());
+            return;
+        };
+        let album_key = app.cover_picker_album.clone();
+        ui.set_cover_picker_status("Uploading cover to Plex…".into());
+        let tx = app.tx.clone();
+        thread::spawn(move || {
+            let result = plex.set_poster(&album_key, &choice.url);
+            let _ = tx.send(Event::CoverApplied(album_key, result));
+        });
+    });
     // Pull down on the library: reload albums, songs and loudness from Plex.
     on!(on_refresh_library, |app, ui| {
         if ui.get_connecting() || app.plex.is_none() {
@@ -2535,6 +2897,21 @@ fn main() -> Result<()> {
             }
             app.tick(&ui);
             app.jam_tick(&ui);
+            let screen = ui.get_screen();
+            if screen != app.slsk_last_screen {
+                let prev = app.slsk_last_screen;
+                app.slsk_last_screen = screen;
+                if prev == 5 && app.slsk_had_downloads {
+                    app.slsk_had_downloads = false;
+                    if let Some(plex) = app.plex.clone() {
+                        let wanted = app.settings.libraries.clone();
+                        thread::spawn(move || plex.refresh_sections(&wanted));
+                    }
+                }
+            }
+            if screen == 5 && app.slsk_poll_at.elapsed() >= Duration::from_secs(3) {
+                app.poll_slsk_downloads();
+            }
         });
     }
     ui.run()?;
