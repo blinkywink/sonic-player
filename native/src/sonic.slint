@@ -192,12 +192,36 @@ component Action inherits Rectangle {
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
+// A ring of dots with the light running round it. Nothing is rotated: the CPU renderer can't.
 component Spinner inherits Rectangle {
     width: 24px; height: 24px;
-    Image {
-        width: 100%; height: 100%;
-        source: @image-url("icons/spinner.svg"); colorize: Palette.accent-ink;
-        transform-rotation: mod(animation-tick(), 900ms) / 900ms * 360deg;
+    property <float> turn: mod(animation-tick(), 960ms) / 960ms;
+    for i in 8: Rectangle {
+        property <float> age: mod(root.turn * 8 - i + 8, 8) / 8;
+        width: root.width * 0.17; height: self.width; border-radius: self.width / 2;
+        x: root.width / 2 + root.width * 0.38 * sin(i * 45deg) - self.width / 2;
+        y: root.height / 2 - root.height * 0.38 * cos(i * 45deg) - self.height / 2;
+        background: Palette.accent-ink.with-alpha(1 - 0.85 * self.age);
+    }
+}
+
+// What an empty page shows, in the middle: an icon (or a spinner), a line or two, and maybe a button.
+component EmptyState inherits Rectangle {
+    in property <image> icon: @image-url("icons/music.svg");
+    in property <bool> busy;
+    in property <string> title;
+    in property <string> detail;
+    horizontal-stretch: 1; vertical-stretch: 1;
+    VerticalLayout {
+        alignment: center; spacing: 10px; padding-left: 24px; padding-right: 24px; padding-bottom: 32px;
+        Rectangle {
+            height: 40px;
+            if root.busy: Spinner { }
+            if !root.busy: Image { width: 32px; height: 32px; source: root.icon; colorize: Palette.muted; }
+        }
+        if root.title != "": Label { text: root.title; height: 24px; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
+        if root.detail != "": Text { text: root.detail; font-size: 14px; color: Palette.muted; wrap: word-wrap; horizontal-alignment: center; }
+        @children
     }
 }
 
@@ -754,7 +778,7 @@ export component Sonic inherits Window {
     in property <image> playing-art;
     in-out property <int> page;
     property <int> prior-page;
-    property <int> settings-tab;
+    in-out property <int> settings-tab;
     property <bool> playlist-picker;
     property <string> playlist-album-key;
     property <int> playlist-track-index: -1;
@@ -1123,24 +1147,13 @@ export component Sonic inherits Window {
             spacing: 0px;
             HorizontalLayout {
                 vertical-stretch: 1;
-                if root.page == 0 && !root.connected && !root.local-enabled: Rectangle {
-                    horizontal-stretch: 1;
-                    VerticalLayout {
-                        x: 24px; y: 40px;
-                        width: min(420px, parent.width - 48px);
-                        spacing: 12px;
-                        alignment: start;
-                        Rectangle {
-                            height: 110px;
-                            border-width: 1px; border-color: Palette.hairline; border-radius: 20px; background: Palette.glass-sheen;
-                            VerticalLayout {
-                                padding: 20px;
-                                spacing: 8px;
-                                Label { text: root.connecting ? "Connecting to Plex…" : "No music source connected"; height: 22px; font-size: 18px; font-weight: 600; }
-                                Text { text: root.connecting ? "Your albums will show up here in a moment." : "Go to Settings to connect Plex or turn on local files to browse and play music here."; wrap: word-wrap; color: Palette.text; font-size: 13px; }
-                            }
-                        }
-                        if !root.connecting: Action { width: 121px; height: 38px; label: "Open Settings"; active: true; clicked => { root.page = 4; } }
+                if root.page == 0 && !root.connected && !root.local-enabled: EmptyState {
+                    busy: root.connecting;
+                    title: root.connecting ? "Connecting to Plex…" : "No music yet";
+                    detail: root.connecting ? "Your albums will show up here in a moment." : "Connect Plex or turn on local files in Settings.";
+                    HorizontalLayout {
+                        alignment: center; padding-top: 6px;
+                        if !root.connecting: Action { width: 140px; height: 38px; label: "Open Settings"; active: true; clicked => { root.page = 4; } }
                     }
                 }
             if root.page == 0 && (root.connected || root.local-enabled): VerticalLayout {
@@ -1163,29 +1176,33 @@ export component Sonic inherits Window {
                             cancelled => { self.text = ""; grid.content-y = 0px; root.search(""); }
                         }
                         if root.local-count > 0: ComboBox { field-color: Palette.surface; width: 104px; model: ["All music", "Local files"]; current-index <=> root.source-index; selected => { root.filter-local(self.current-index == 1); } }
-                        Rectangle { width: 108px; Action { width: 108px; height: 34px; font-size: 13px; label: root.connecting ? "Refreshing…" : "Refresh library"; clicked => { if !root.connecting { root.refresh-library(); } } } }
-                        Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "Add music"; icon: @image-url("icons/plus.svg"); clicked => { root.page = 5; root.slsk-refresh-downloads(); } } if root.slsk-active > 0: Rectangle { x: parent.width - 8px; y: -2px; width: 10px; height: 10px; border-radius: 5px; background: Palette.accent-ink; border-width: 2px; border-color: Palette.background; } }
+                        Rectangle { width: 108px; Action { width: 108px; height: 34px; font-size: 13px; active: true; label: "Add music"; clicked => { root.page = 5; root.slsk-refresh-downloads(); } } if root.slsk-active > 0: Rectangle { x: parent.width - 8px; y: -2px; width: 10px; height: 10px; border-radius: 5px; background: Palette.accent-ink; border-width: 2px; border-color: Palette.background; } }
+                        Rectangle {
+                            width: 34px;
+                            if !root.connecting: IconButton { width: 34px; height: 34px; outlined: true; label: "Refresh library"; icon: @image-url("icons/retry.svg"); clicked => { root.refresh-library(); } }
+                            if root.connecting: Spinner { width: 20px; height: 20px; }
+                        }
                     }
                     sort-controls := HorizontalLayout {
                         x: library-controls.stacked ? 0px : parent.width - self.width;
                         y: library-controls.stacked ? 46px : 0px;
                         width: 399px; height: 35px; spacing: 7px;
-                        Label { width: 46px; text: "Sort by"; font-size: 12px; }
+                        Label { width: 46px; text: "Sort by"; font-size: 12px; color: Palette.muted; horizontal-alignment: right; }
                         Rectangle { width: 116px; ComboBox { field-color: Palette.surface;
                             width: 116px; height: 34px; current-index <=> root.sort-index;
                             model: ["Title (A–Z)", "Title (Z–A)", "Artist (A–Z)", "Artist (Z–A)", "Year (newest)", "Year (oldest)", "Recently added"];
                             selected => { grid.content-y = 0px; root.sort-albums(self.current-index); }
                         } }
-                        Label { width: 58px; text: "Group by"; font-size: 12px; }
+                        Label { width: 58px; text: "Group by"; font-size: 12px; color: Palette.muted; horizontal-alignment: right; }
                         Rectangle { width: 72px; ComboBox { field-color: Palette.surface; width: 72px; height: 34px; model: ["None", "Artist", "Year"]; current-index <=> root.group-index; selected => { grid.content-y = 0px; root.group-albums(self.current-index); } } }
                         Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "Grid view"; icon: @image-url("icons/grid.svg"); selected: !root.list-mode; clicked => { root.list-mode = false; grid.content-y = 0px; } } }
                         Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "List view"; icon: @image-url("icons/queue.svg"); selected: root.list-mode; clicked => { root.list-mode = true; grid.content-y = 0px; } } }
                     }
                 }
-                if root.albums.length == 0 && !root.searching: Label {
-                    text: root.connecting ? "Loading your albums…" : root.local-enabled && root.local-count == 0 && !root.connected ? root.local-status : "No albums found.";
-                    color: Palette.muted;
-                    height: 22px;
+                if root.albums.length == 0 && !root.searching: EmptyState {
+                    vertical-stretch: 1000;
+                    busy: root.connecting;
+                    detail: root.connecting ? "Loading your albums…" : root.local-enabled && root.local-count == 0 && !root.connected ? root.local-status : "No albums found.";
                 }
                 HorizontalLayout {
                     spacing: 24px;
@@ -1368,6 +1385,7 @@ export component Sonic inherits Window {
                     y: now-playing.split ? now-playing.cover-y : 40px + (now-playing.area-height - now-playing.info-height - self.height) / 2;
                     clip: true;
                     property <int> wrap-chars: floor(self.width / 19px);
+                    if root.lyrics-loading && root.lyrics.length == 0: Spinner { }
                     init => { root.lyrics-layout(self.wrap-chars); }
                     changed wrap-chars => { root.lyrics-layout(self.wrap-chars); }
                     property <length> total: root.lyrics.length > 0
@@ -1418,7 +1436,7 @@ export component Sonic inherits Window {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     x: 24px; y: 40px;
-                    width: min(776px, parent.width - 48px);
+                    width: min(920px, parent.width - 48px);
                     height: parent.height - 56px;
                     spacing: 21px;
                     // Listen together: who's in the jam, and Start / Join / Leave.
@@ -1456,18 +1474,15 @@ export component Sonic inherits Window {
                     if root.queue.length > 0: HorizontalLayout {
                         height: 35px; spacing: 14px;
                         Label {
-                            text: "NOW & UP NEXT · " + (root.queue.length - max(0, root.current-track)) + ((root.queue.length - max(0, root.current-track)) == 1 ? " TRACK · " : " TRACKS · ") + root.queue-duration;
+                            text: "NOW & UP NEXT · " + (root.queue.length - max(0, root.current-track)) + ((root.queue.length - max(0, root.current-track)) == 1 ? " SONG · " : " SONGS · ") + root.queue-duration;
                             font-size: 15px; font-weight: 600; color: Palette.muted; letter-spacing: 0.06px; horizontal-stretch: 1;
                         }
                         Action { width: 105px; height: 35px; muted-label: true; font-size: 13px; label: "Clear queue"; clicked => { root.clear-queue(); } }
                     }
-                    if root.queue.length == 0: VerticalLayout {
-                        alignment: start; padding-top: 76px; spacing: 14px;
-                        Label { text: "♪"; height: 64px; horizontal-alignment: center; font-size: 55px; color: Palette.text; opacity: 0.3; }
-                        Label { text: root.connected || root.local-enabled ? "Queue is empty. Add tracks from Music." : "Sign in to Plex or enable local files in Settings to add and see your queue.";
-                            height: 32px; horizontal-alignment: center; font-size: 15px; color: Palette.muted; }
+                    if root.queue.length == 0: EmptyState {
+                        icon: @image-url("icons/queue.svg");
+                        detail: root.connected || root.local-enabled ? "Your queue is empty. Play an album to fill it." : "Connect Plex or turn on local files in Settings.";
                     }
-                    if root.queue.length == 0: Rectangle { vertical-stretch: 1; }
                     if root.queue.length > 0: ListView {
                         vertical-scrollbar-policy: always-off;
                         vertical-stretch: 1;
@@ -1558,7 +1573,7 @@ export component Sonic inherits Window {
                     HorizontalLayout {
                         spacing: 10px; alignment: start; height: 34px;
                         Label { text: "Playlists"; font-size: 24px; font-weight: 700; }
-                        Action { width: 34px; height: 34px; label: "+"; font-size: 18px; accessible-label: "New playlist"; clicked => { root.creating-playlist = true; } }
+                        IconButton { width: 34px; height: 34px; outlined: true; label: "New playlist"; icon: @image-url("icons/plus.svg"); clicked => { root.creating-playlist = true; } }
                     }
                     if root.creating-playlist: HorizontalLayout {
                         spacing: 7px; alignment: start; height: 39px;
@@ -1600,7 +1615,7 @@ export component Sonic inherits Window {
                                     VerticalLayout {
                                         padding-top: 10px; padding-left: 2px; padding-right: 2px; spacing: 4px;
                                         Label { text: card.name; font-size: 14px; font-weight: 600; height: 18px; }
-                                        Label { text: card.count + (card.count == 1 ? " track" : " tracks"); font-size: 11px; opacity: 0.8; height: 14px; }
+                                        Label { text: card.count + (card.count == 1 ? " song" : " songs"); font-size: 11px; opacity: 0.8; height: 14px; }
                                     }
                                 }
                                 RowInput {
@@ -1612,8 +1627,7 @@ export component Sonic inherits Window {
                             }
                         }
                     }
-                    if root.playlist-cards.length == 0: Label { text: "Create a playlist to get started."; height: 20px; color: Palette.muted; }
-                    if root.playlist-cards.length == 0: Rectangle { vertical-stretch: 1; }
+                    if root.playlist-cards.length == 0: EmptyState { icon: @image-url("icons/playlists.svg"); detail: "Create a playlist to get started."; }
                 }
             }
             if root.page == 3 && root.playlist-current >= 0: Rectangle {
@@ -1623,7 +1637,7 @@ export component Sonic inherits Window {
                     spacing: 10px;
                     HorizontalLayout {
                         height: 35px;
-                        Action { width: 74px; height: 35px; font-size: 13px; label: "← Back"; clicked => {
+                        IconButton { width: 35px; height: 35px; outlined: true; label: "Back to playlists"; icon: @image-url("icons/chevron-left.svg"); clicked => {
                             root.playlist-selected(-1); root.editing-playlist = false; root.renaming-playlist = false; root.playlist-options = false;
                         } }
                         Rectangle { horizontal-stretch: 1; }
@@ -1672,7 +1686,7 @@ export component Sonic inherits Window {
                                             cancelled => { root.renaming-playlist = false; }
                                             focus-lost => { root.rename-playlist(self.text); root.renaming-playlist = false; }
                                         }
-                                        Label { text: root.playlist-items.length + (root.playlist-items.length == 1 ? " track" : " tracks"); font-size: 14px; color: Palette.muted; height: 19px; }
+                                        Label { text: root.playlist-items.length + (root.playlist-items.length == 1 ? " song" : " songs"); font-size: 14px; color: Palette.muted; height: 19px; }
                                         // Wrapped so the fixed-size button does not cap the column width.
                                         if root.playlist-items.length > 0: HorizontalLayout {
                                             alignment: start;
@@ -1791,7 +1805,7 @@ export component Sonic inherits Window {
                     padding-left: 24px; padding-right: 24px; padding-top: 40px; padding-bottom: 16px;
                     spacing: 24px;
                     HorizontalLayout {
-                        spacing: 8px; alignment: start;
+                        spacing: 8px;
                         for name[index] in ["Playback", "Appearance", "Library", "Sharing"]: Action {
                             width: index == 1 ? 114px : index == 2 ? 81px : 94px;
                             label: name;
@@ -1799,6 +1813,7 @@ export component Sonic inherits Window {
                             active: root.settings-tab == index;
                             clicked => { root.settings-tab = index; }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                         Label { text: "Sonic " + root.app-version; font-size: 12px; color: Palette.muted; width: 90px; horizontal-alignment: right; }
                         Action { width: 146px; font-size: 13px; label: "Check for updates"; clicked => { root.check-for-updates(); } }
                     }
@@ -2139,7 +2154,7 @@ export component Sonic inherits Window {
                             for item in root.slsk-results: Rectangle {
                                 height: 88px;
                                 Rectangle {
-                                    y: 0px; height: 80px; border-radius: 18px;
+                                    x: 0px; y: 0px; width: parent.width - 14px; height: 80px; border-radius: 18px;
                                     background: row-hit.has-hover ? Palette.glass-hover : Palette.glass;
                                     animate background { duration: 120ms; }
                                     row-hit := TouchArea { }
@@ -2260,10 +2275,10 @@ export component Sonic inherits Window {
                     height: parent.height - 14px; alignment: center; spacing: 2px;
                     HorizontalLayout {
                         height: 18px; spacing: 8px;
-                        Label { text: root.track-title; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: root.track-title == "—" ? "Nothing playing" : root.track-title; font-weight: 600; horizontal-stretch: 1; }
                         if root.track-loading: Label { text: "Loading…"; font-size: 11px; color: Palette.muted; }
                     }
-                    Label { text: root.track-artist; height: 16px; color: Palette.muted; font-size: 12px; }
+                    Label { text: root.track-title == "—" ? "Pick an album to start" : root.track-artist; height: 16px; color: Palette.muted; font-size: 12px; }
                 }
                 VerticalLayout {
                     width: footer.show-extra ? min(440px, parent.width - 440px) : 160px;

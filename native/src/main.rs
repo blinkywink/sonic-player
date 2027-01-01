@@ -6509,3 +6509,6 @@ mod drag_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shots;

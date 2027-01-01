@@ -3126,3 +3126,6 @@ fn main() -> Result<()> {
     ui.run()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod shots;
