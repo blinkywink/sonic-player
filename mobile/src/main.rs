@@ -1772,9 +1772,9 @@ impl App {
                         self.slsk_model.set_vec(rows);
                         ui.set_slsk_status(
                             if count == 0 {
-                                "No matches found on Soulseek.".into()
+                                "Nothing found. Try fewer words or another spelling.".into()
                             } else {
-                                format!("{count} result{} (320 kbps MP3 preferred).", if count == 1 { "" } else { "s" }).into()
+                                format!("{count} result{}", if count == 1 { "" } else { "s" }).into()
                             },
                         );
                         for (i, item) in self.slsk_items.iter().enumerate() {

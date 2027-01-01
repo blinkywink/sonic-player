@@ -192,6 +192,70 @@ component Action inherits Rectangle {
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
+component Spinner inherits Rectangle {
+    width: 24px; height: 24px;
+    Image {
+        width: 100%; height: 100%;
+        source: @image-url("icons/spinner.svg"); colorize: Palette.accent-ink;
+        transform-rotation: mod(animation-tick(), 900ms) / 900ms * 360deg;
+    }
+}
+
+// A centred pop-up over a dimmed window. Esc or a click outside closes it.
+component Dialog inherits Rectangle {
+    in property <length> panel-width: 360px;
+    callback closed;
+    property <bool> shown;
+    background: root.shown ? #00000099 : transparent;
+    animate background { duration: 160ms; }
+    Timer { interval: 10ms; running: !root.shown; triggered => { root.shown = true; } }
+    TouchArea { clicked => { root.closed(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.closed(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        width: min(root.panel-width, parent.width - 48px); height: body.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (root.shown ? 0px : 14px);
+        opacity: root.shown ? 1 : 0;
+        animate y { duration: 200ms; easing: ease-out; }
+        animate opacity { duration: 160ms; }
+        background: Palette.surface; border-radius: 24px; border-width: 1px; border-color: Palette.hairline;
+        drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
+        clip: true;
+        TouchArea { }
+        body := VerticalLayout { padding: 22px; spacing: 12px; @children }
+    }
+}
+
+// "Are you sure?" before something is deleted.
+component ConfirmDelete inherits Dialog {
+    in property <string> heading;
+    in property <string> detail;
+    callback confirmed;
+    VerticalLayout {
+        spacing: 6px;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; color: Palette.text; wrap: word-wrap; }
+        Text { text: root.detail; font-size: 13px; color: Palette.muted; wrap: word-wrap; }
+    }
+    HorizontalLayout {
+        alignment: end; spacing: 8px; padding-top: 4px;
+        Action { width: 88px; height: 36px; font-size: 13px; label: "Cancel"; clicked => { root.closed(); } }
+        Rectangle {
+            width: 88px; height: 36px; border-radius: 12px;
+            background: del-hit.has-hover ? #f05a5f : #e5484d;
+            accessible-role: button; accessible-label: "Delete";
+            accessible-action-default => { root.confirmed(); }
+            Label { width: parent.width; height: parent.height; text: "Delete"; font-size: 13px; font-weight: 600; color: white; horizontal-alignment: center; }
+            del-hit := TouchArea { mouse-cursor: pointer; clicked => { root.confirmed(); } }
+        }
+    }
+}
+
 component IconButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -2026,70 +2090,80 @@ export component Sonic inherits Window {
             if root.page == 5: VerticalLayout {
                 horizontal-stretch: 1;
                 padding: 24px; padding-top: 32px; padding-bottom: 16px;
-                spacing: 14px;
+                spacing: 16px;
                 HorizontalLayout {
-                    height: 36px; spacing: 10px;
-                    Action { width: 82px; height: 34px; font-size: 13px; label: "← Home"; clicked => { root.page = 0; } }
-                    Label { text: "Add music"; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
-                    Action { width: 130px; height: 34px; font-size: 12px; label: "Refresh status"; clicked => { root.slsk-refresh-downloads(); } }
+                    height: 36px; spacing: 12px;
+                    IconButton { width: 36px; height: 36px; outlined: true; label: "Back to Home"; icon: @image-url("icons/chevron-left.svg"); clicked => { root.page = 0; } }
+                    Label { text: "Add music"; font-size: 22px; font-weight: 700; horizontal-stretch: 1; }
                 }
                 HorizontalLayout {
-                    height: 36px; spacing: 10px;
+                    height: 40px; spacing: 10px;
                     slsk-input := LineEdit {
-                        horizontal-stretch: 1; min-width: 0px; field-color: Palette.surface;
-                        placeholder-text: "Search songs or albums on Soulseek…";
+                        height: 40px; horizontal-stretch: 1; min-width: 0px; field-color: Palette.surface;
+                        placeholder-text: "Artist, album or song";
                         text <=> root.slsk-query;
-                        accepted => { root.slsk-search(self.text, root.slsk-kind); }
+                        init => { self.grab-focus(); }
+                        accepted => { if self.text != "" && !root.slsk-searching { root.slsk-search(self.text, root.slsk-kind); } }
                     }
                     ComboBox {
-                        field-color: Palette.surface; width: 100px;
+                        height: 40px; field-color: Palette.surface; width: 104px;
                         model: ["All", "Albums", "Songs"];
                         current-index: root.slsk-kind;
                         selected => { root.slsk-search(slsk-input.text, self.current-index); }
                     }
                     Action {
-                        width: 92px; height: 34px; active: true; font-size: 13px;
-                        label: root.slsk-searching ? "Searching…" : "Search";
-                        clicked => { if !root.slsk-searching { root.slsk-search(slsk-input.text, root.slsk-kind); } }
+                        width: 96px; height: 40px; active: true; label: "Search";
+                        clicked => { if slsk-input.text != "" && !root.slsk-searching { root.slsk-search(slsk-input.text, root.slsk-kind); } }
                     }
                 }
-                Text {
-                    text: root.slsk-status != "" ? root.slsk-status : "Prefers 320 kbps MP3 (lossless and other formats convert automatically on the server).";
-                    font-size: 12px; color: Palette.muted; wrap: word-wrap;
-                }
                 HorizontalLayout {
-                    vertical-stretch: 1; spacing: 18px;
+                    vertical-stretch: 1; spacing: 20px;
                     VerticalLayout {
-                        horizontal-stretch: 3; spacing: 8px;
-                        Label { text: "RESULTS"; font-size: 11px; font-weight: 600; color: Palette.muted; height: 16px; }
-                        if root.slsk-results.length == 0 && !root.slsk-searching: Text {
-                            text: "Search for an artist, album, or song above to see options with cover art.";
-                            font-size: 13px; color: Palette.muted; wrap: word-wrap;
+                        horizontal-stretch: 3; spacing: 10px;
+                        if !root.slsk-searching && root.slsk-results.length > 0 && root.slsk-status != "": Text {
+                            text: root.slsk-status; font-size: 12px; color: Palette.muted; wrap: word-wrap;
                         }
-                        ListView {
+                        if root.slsk-searching || root.slsk-results.length == 0: Rectangle {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: center; spacing: 12px;
+                                Rectangle {
+                                    height: 34px;
+                                    if root.slsk-searching: Spinner { }
+                                    if !root.slsk-searching: Image { width: 30px; height: 30px; source: @image-url("icons/music.svg"); colorize: Palette.muted; }
+                                }
+                                Text {
+                                    text: root.slsk-searching ? "Searching…" : root.slsk-status != "" ? root.slsk-status : "Find an album or song and it's added to your Plex library.";
+                                    font-size: 14px; color: Palette.muted; wrap: word-wrap; horizontal-alignment: center;
+                                }
+                            }
+                        }
+                        if !root.slsk-searching && root.slsk-results.length > 0: ListView {
                             vertical-stretch: 1;
                             for item in root.slsk-results: Rectangle {
-                                height: 112px;
+                                height: 88px;
                                 Rectangle {
-                                    height: 104px; border-radius: 14px;
-                                    background: Palette.glass; border-width: 1px; border-color: Palette.hairline;
+                                    y: 0px; height: 80px; border-radius: 18px;
+                                    background: row-hit.has-hover ? Palette.glass-hover : Palette.glass;
+                                    animate background { duration: 120ms; }
+                                    row-hit := TouchArea { }
                                     HorizontalLayout {
-                                        padding: 10px; spacing: 12px;
+                                        padding: 10px; padding-right: 14px; spacing: 14px;
                                         Rectangle {
-                                            width: 84px; height: 84px; border-radius: 10px; clip: true; background: Palette.background;
+                                            width: 60px; height: 60px; border-radius: 10px; clip: true; background: Palette.background;
                                             Artwork { width: parent.width; height: parent.height; source: item.cover; }
                                         }
                                         VerticalLayout {
-                                            horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                            horizontal-stretch: 1; alignment: center; spacing: 3px;
                                             Label { text: item.title; font-size: 15px; font-weight: 600; height: 20px; }
                                             Label { text: item.subtitle; font-size: 13px; color: Palette.muted; height: 17px; }
                                         }
                                         VerticalLayout {
                                             alignment: center; width: 92px;
                                             Action {
-                                                width: 92px; height: 32px; font-size: 12px;
-                                                active: !item.queued;
-                                                label: item.queued ? "Queued" : "Download";
+                                                width: 92px; height: 34px; font-size: 13px;
+                                                active: !item.queued; muted-label: item.queued;
+                                                label: item.queued ? "Added" : "Get";
                                                 clicked => { if !item.queued { root.slsk-download(item.index); } }
                                             }
                                         }
@@ -2098,30 +2172,25 @@ export component Sonic inherits Window {
                             }
                         }
                     }
-                    VerticalLayout {
-                        horizontal-stretch: 2; min-width: 220px; max-width: 340px; spacing: 8px;
-                        Label { text: "DOWNLOADS"; font-size: 11px; font-weight: 600; color: Palette.muted; height: 16px; }
-                        if root.slsk-downloads.length == 0: Text {
-                            text: "No downloads right now.";
-                            font-size: 12px; color: Palette.muted; wrap: word-wrap;
-                        }
+                    if root.slsk-downloads.length > 0: VerticalLayout {
+                        horizontal-stretch: 2; min-width: 220px; max-width: 320px; spacing: 10px;
+                        Label { text: "Downloads"; font-size: 15px; font-weight: 600; height: 20px; }
                         ListView {
                             vertical-stretch: 1;
                             for dl in root.slsk-downloads: Rectangle {
-                                height: 64px;
+                                height: 72px;
                                 Rectangle {
-                                    height: 58px; border-radius: 12px;
-                                    background: Palette.glass; border-width: 1px; border-color: Palette.hairline;
+                                    y: 0px; height: 64px; border-radius: 16px; background: Palette.glass;
                                     VerticalLayout {
-                                        padding: 10px; spacing: 3px;
-                                        Label { text: dl.title; font-size: 12px; font-weight: 600; height: 16px; }
+                                        padding: 12px; spacing: 3px;
+                                        Label { text: dl.title; font-size: 13px; font-weight: 600; height: 16px; }
                                         Label { text: dl.detail; font-size: 11px; color: Palette.muted; height: 14px; }
                                         Rectangle {
-                                            height: 4px; border-radius: 2px; background: Palette.background;
+                                            height: 4px; border-radius: 2px; background: Palette.hairline;
                                             Rectangle {
-                                                x: 0; height: 4px; border-radius: 2px;
+                                                x: 0; height: 4px; border-radius: 2px; background: Palette.accent-ink;
                                                 width: parent.width * clamp(dl.percent / 100.0, 0.0, 1.0);
-                                                background: Palette.accent;
+                                                animate width { duration: 400ms; easing: ease-out; }
                                             }
                                         }
                                     }
@@ -2263,7 +2332,7 @@ export component Sonic inherits Window {
                     }
                     HorizontalLayout {
                         alignment: start; spacing: 8px; height: 34px;
-                        Action { width: 124px; height: 34px; font-size: 13px; label: "Create and add"; active: true; clicked => {
+                        Action { width: 116px; height: 34px; font-size: 13px; label: "Create and add"; active: true; clicked => {
                             root.create-playlist(picker-name.text == "" ? "New Playlist" : picker-name.text);
                             root.choose-playlist(root.playlist-target);
                         } }
@@ -2293,131 +2362,61 @@ export component Sonic inherits Window {
             }
         }
     }
-    if root.delete-playlist-index >= 0: Rectangle {
+    if root.delete-playlist-index >= 0: ConfirmDelete {
         x: 0px; y: 0px; width: root.width; height: root.height;
-        background: #00000099;
-        TouchArea { clicked => { root.delete-playlist-index = -1; } }
-        FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape { root.delete-playlist-index = -1; return accept; }
-                return reject;
-            }
-        }
-        Rectangle {
-            width: 300px; height: 136px;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            background: Palette.surface; border-radius: 20px; border-width: 1px; border-color: Palette.hairline;
-            drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
-            TouchArea { }
-            VerticalLayout {
-                padding: 20px; spacing: 8px;
-                Label { text: "Delete this playlist?"; height: 24px; font-size: 17px; font-weight: 700; }
-                Label {
-                    text: root.delete-playlist-index < root.playlist-cards.length ? "“" + root.playlist-cards[root.delete-playlist-index].name + "” will be removed." : "";
-                    height: 18px; font-size: 13px; color: Palette.muted;
-                }
-                HorizontalLayout {
-                    alignment: end; spacing: 8px; padding-top: 6px; height: 40px;
-                    Action { width: 76px; height: 34px; font-size: 13px; label: "Cancel"; clicked => { root.delete-playlist-index = -1; } }
-                    Action { width: 76px; height: 34px; font-size: 13px; label: "Delete"; danger: true; clicked => {
-                        root.delete-playlist-at(root.delete-playlist-index);
-                        root.delete-playlist-index = -1;
-                        root.editing-playlist = false;
-                    } }
-                }
-            }
+        heading: root.delete-playlist-index < root.playlist-cards.length ? "Delete “" + root.playlist-cards[root.delete-playlist-index].name + "”?" : "Delete this playlist?";
+        detail: "The playlist is removed. Its songs stay in your library.";
+        closed => { root.delete-playlist-index = -1; }
+        confirmed => {
+            root.delete-playlist-at(root.delete-playlist-index);
+            root.delete-playlist-index = -1;
+            root.editing-playlist = false;
         }
     }
-    if root.delete-open: Rectangle {
+    if root.delete-open: ConfirmDelete {
         x: 0px; y: 0px; width: root.width; height: root.height;
-        background: #00000099;
-        TouchArea { clicked => { root.delete-open = false; } }
-        FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape { root.delete-open = false; return accept; }
-                return reject;
-            }
-        }
-        Rectangle {
-            width: 340px; height: 150px;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            background: Palette.surface; border-radius: 20px; border-width: 1px; border-color: Palette.hairline;
-            drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
-            TouchArea { }
-            VerticalLayout {
-                padding: 20px; spacing: 8px;
-                Label { text: "Delete from Plex?"; height: 24px; font-size: 17px; font-weight: 700; }
-                Label { text: root.delete-title; height: 18px; font-size: 13px; font-weight: 600; }
-                Text { text: root.delete-detail; font-size: 12px; color: Palette.muted; wrap: word-wrap; }
-                HorizontalLayout {
-                    alignment: end; spacing: 8px; padding-top: 4px; height: 38px;
-                    Action { width: 76px; height: 34px; font-size: 13px; label: "Cancel"; clicked => { root.delete-open = false; } }
-                    Action { width: 76px; height: 34px; font-size: 13px; label: "Delete"; danger: true; clicked => {
-                        root.delete-open = false;
-                        root.confirm-delete();
-                    } }
-                }
-            }
-        }
+        heading: "Delete “" + root.delete-title + "”?";
+        detail: root.delete-detail;
+        closed => { root.delete-open = false; }
+        confirmed => { root.delete-open = false; root.confirm-delete(); }
     }
-    if root.cover-picker-open: Rectangle {
+    if root.cover-picker-open: Dialog {
         x: 0px; y: 0px; width: root.width; height: root.height;
-        background: #00000099;
-        TouchArea { clicked => { root.cover-picker-open = false; } }
-        FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape { root.cover-picker-open = false; return accept; }
-                return reject;
-            }
-        }
-        Rectangle {
-            width: min(640px, parent.width - 48px);
-            height: min(500px, parent.height - 64px);
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            background: Palette.surface; border-radius: 20px; border-width: 1px; border-color: Palette.hairline;
-            drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
-            clip: true;
-            TouchArea { }
+        panel-width: 600px;
+        closed => { root.cover-picker-open = false; }
+        HorizontalLayout {
+            height: 40px; spacing: 10px;
             VerticalLayout {
-                padding: 20px; spacing: 12px;
-                HorizontalLayout {
-                    height: 30px; spacing: 10px;
-                    Label { text: "Find higher-res cover · " + root.cover-picker-title; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
-                    Action { width: 70px; height: 30px; font-size: 12px; label: "Close"; clicked => { root.cover-picker-open = false; } }
-                }
-                if root.cover-picker-status != "": Text { text: root.cover-picker-status; font-size: 12px; color: Palette.muted; wrap: word-wrap; }
-                if root.cover-picker-loading: Label { text: "Searching for high-resolution covers…"; font-size: 13px; color: Palette.muted; height: 24px; }
-                ListView {
-                    vertical-stretch: 1;
-                    for choice in root.cover-choices: Rectangle {
-                        height: 82px;
+                horizontal-stretch: 1; alignment: center; spacing: 2px;
+                Label { text: "Choose a cover"; font-size: 18px; font-weight: 700; height: 22px; }
+                Label { text: root.cover-picker-title; font-size: 12px; color: Palette.muted; height: 16px; }
+            }
+            IconButton { width: 34px; height: 34px; label: "Close"; icon: @image-url("icons/close.svg"); clicked => { root.cover-picker-open = false; } }
+        }
+        if root.cover-picker-status != "" && !root.cover-picker-loading: Text { text: root.cover-picker-status; font-size: 12px; color: Palette.muted; wrap: word-wrap; }
+        Rectangle {
+            height: min(400px, root.height - 220px);
+            if root.cover-picker-loading: Spinner { }
+            ListView {
+                for choice in root.cover-choices: Rectangle {
+                    height: 80px; border-radius: 16px;
+                    background: cov-hit.has-hover ? Palette.hover : transparent;
+                    animate background { duration: 120ms; }
+                    accessible-role: button; accessible-label: "Use cover: " + choice.title;
+                    accessible-action-default => { root.pick-cover(choice.index); }
+                    HorizontalLayout {
+                        padding: 8px; spacing: 14px;
                         Rectangle {
-                            height: 76px; border-radius: 12px;
-                            background: cov-hit.has-hover ? Palette.hover : Palette.background;
-                            border-width: 1px; border-color: Palette.hairline;
-                            HorizontalLayout {
-                                padding: 10px; spacing: 12px;
-                                Rectangle {
-                                    width: 56px; height: 56px; border-radius: 8px; clip: true; background: Palette.surface;
-                                    Artwork { width: parent.width; height: parent.height; source: choice.art; }
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1; alignment: center; spacing: 2px;
-                                    Label { text: choice.title; font-size: 13px; font-weight: 600; height: 18px; }
-                                    Label { text: choice.artist + (choice.year == "" ? "" : " · " + choice.year); font-size: 12px; color: Palette.muted; height: 16px; }
-                                    Label { text: choice.size; font-size: 11px; color: Palette.muted; height: 14px; }
-                                }
-                                VerticalLayout {
-                                    alignment: center; width: 96px;
-                                    Action { width: 96px; height: 32px; font-size: 12px; active: true; label: "Use cover"; clicked => { root.pick-cover(choice.index); } }
-                                }
-                            }
-                            cov-hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick-cover(choice.index); } }
+                            width: 64px; height: 64px; border-radius: 10px; clip: true; background: Palette.background;
+                            Artwork { width: parent.width; height: parent.height; source: choice.art; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center; spacing: 3px;
+                            Label { text: choice.title; font-size: 14px; font-weight: 600; height: 19px; }
+                            Label { text: choice.artist + (choice.year == "" ? "" : " · " + choice.year) + " · " + choice.size; font-size: 12px; color: Palette.muted; height: 16px; }
                         }
                     }
+                    cov-hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick-cover(choice.index); } }
                 }
             }
         }
@@ -2440,33 +2439,37 @@ export component Sonic inherits Window {
         menu-panel := Rectangle {
             property <bool> plain: root.menu-kind == 3;
             property <[MenuEntry]> entries: self.plain
-                ? [{ label: "Add to queue" }, { label: "Shuffle play" }, { label: "Delete", danger: true }]
+                ? [
+                    { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
+                    { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
+                    { label: "Delete…", icon: @image-url("icons/trash.svg"), danger: true },
+                ]
                 : root.menu-kind == 0
                 ? [
                     { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
                     { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
                     { label: "Add to playlist", icon: @image-url("icons/menu-add-playlist.svg") },
                     { label: "Find cover…", icon: @image-url("icons/grid.svg") },
-                    { label: "Delete", danger: true },
+                    { label: "Delete…", icon: @image-url("icons/trash.svg"), danger: true },
                 ]
                 : (root.menu-kind == 1 || root.menu-kind == 4)
                 ? [
                     { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
                     { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
                     { label: "Add to playlist", icon: @image-url("icons/menu-add-playlist.svg") },
-                    { label: "Delete", danger: true },
+                    { label: "Delete…", icon: @image-url("icons/trash.svg"), danger: true },
                 ]
                 : [
                     { label: "Add to queue", icon: @image-url("icons/menu-queue.svg") },
                     { label: "Shuffle play", icon: @image-url("icons/menu-shuffle.svg") },
                     { label: "Add to playlist", icon: @image-url("icons/menu-add-playlist.svg") },
                 ];
-            property <length> item-height: self.plain ? 35px : 34px;
-            width: self.plain ? 140px : 192px;
+            property <length> item-height: 36px;
+            width: 200px;
             height: 14px + self.entries.length * self.item-height;
             x: max(4px, min(root.menu-x, root.width - self.width - 4px));
             y: max(4px, min(root.menu-y, root.height - self.height - 4px));
-            border-radius: self.plain ? 12px : 14px;
+            border-radius: 16px;
             border-width: 1px; border-color: Palette.hairline;
             background: Palette.surface;
             drop-shadow-color: #00000066; drop-shadow-blur: 40px; drop-shadow-offset-y: 14px;
@@ -2477,18 +2480,18 @@ export component Sonic inherits Window {
                 padding-left: 6px; padding-right: 6px;
                 for entry[choice] in menu-panel.entries: Rectangle {
                     height: menu-panel.item-height;
-                    border-radius: menu-panel.plain ? 9px : 8px;
+                    border-radius: 10px;
                     background: menu-hit.has-hover ? Palette.hover : transparent;
                     accessible-role: button;
                     accessible-label: entry.label;
                     accessible-action-default => { root.menu-choose(choice); }
                     HorizontalLayout {
-                        padding-left: menu-panel.plain ? 13px : 14px; padding-right: 14px; spacing: 10px;
-                        if !menu-panel.plain: Rectangle {
+                        padding-left: 12px; padding-right: 14px; spacing: 10px;
+                        Rectangle {
                             width: 18px;
                             Image {
                                 x: 1px; y: (parent.height - 16px) / 2; width: 16px; height: 16px;
-                                source: entry.icon; colorize: Palette.text;
+                                source: entry.icon; colorize: entry.danger ? #ef4444 : Palette.text;
                             }
                         }
                         Text {

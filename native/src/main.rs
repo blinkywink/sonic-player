@@ -2067,9 +2067,9 @@ impl State {
                         self.slsk_model.set_vec(rows);
                         ui.set_slsk_status(
                             if count == 0 {
-                                "No matches found on Soulseek.".into()
+                                "Nothing found. Try fewer words or another spelling.".into()
                             } else {
-                                format!("{count} result{} found (320 kbps MP3 preferred).", if count == 1 { "" } else { "s" }).into()
+                                format!("{count} result{}", if count == 1 { "" } else { "s" }).into()
                             },
                         );
                         for (i, item) in self.slsk_items.iter().enumerate() {
@@ -2104,7 +2104,7 @@ impl State {
                         row.queued = true;
                         self.slsk_model.set_row_data(index, row);
                     }
-                    ui.set_notice("Queued download on Soulseek! It will show up in Plex once converted.".into());
+                    ui.set_notice("Downloading. It shows up in Plex when it's ready.".into());
                     self.poll_slsk_downloads(tx);
                 }
                 Err(err) => {
