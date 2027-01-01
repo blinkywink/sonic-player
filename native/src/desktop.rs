@@ -115,6 +115,14 @@ impl Tray {
                 }
                 return None;
             }
+            let weak = ui.as_weak();
+            crate::taskbar::attach(hwnd, move |button| {
+                let _ = weak.upgrade_in_event_loop(move |ui| match button {
+                    crate::taskbar::Button::Previous => ui.invoke_previous_track(),
+                    crate::taskbar::Button::PlayPause => ui.invoke_toggle_play(),
+                    crate::taskbar::Button::Next => ui.invoke_next_track(),
+                });
+            });
             Some(Self { data, custom_icon })
         }
     }
@@ -232,6 +240,9 @@ unsafe extern "system" fn window_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if crate::taskbar::message(message, wparam) {
+        return 0;
+    }
     unsafe {
         if message == WM_CLOSE {
             if CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {

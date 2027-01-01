@@ -4,6 +4,8 @@ mod cache;
 mod credentials;
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod taskbar;
 mod discord;
 mod eq;
 mod hub;
@@ -5922,6 +5924,8 @@ fn main() -> Result<()> {
             state.listened += delta.min(Duration::from_millis(600));
         }
         state.was_playing = ui.get_playing();
+        #[cfg(windows)]
+        taskbar::show(ui.get_playing(), !state.queue.is_empty());
         state.sync_handoff(&ui, &tx);
         for event in rx.try_iter().take(12) {
             state.receive(&ui, &tx, event);
