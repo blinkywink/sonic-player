@@ -466,6 +466,22 @@ impl Plex {
             .map(|section| format!("{}:{}:{}", section.key, section.changed_at, section.updated_at))
             .collect();
         stamp.sort();
+        // A new cover doesn't always change the library's own dates.
+        for section in if chosen.is_empty() { vec![self.library.clone()] } else { chosen } {
+            let newest = self
+                .send(&format!("/library/sections/{section}/all"), |request| {
+                    request.timeout(Duration::from_secs(5)).query(&[
+                        ("type", "9"),
+                        ("sort", "updatedAt:desc"),
+                        ("X-Plex-Container-Start", "0"),
+                        ("X-Plex-Container-Size", "1"),
+                    ])
+                })
+                .ok()?
+                .json::<Envelope<Items>>()
+                .ok()?;
+            stamp.extend(newest.container.entries.first().map(|album| format!("{}:{}", album.rating_key, album.thumb)));
+        }
         Some(format!("{}|{}", self.server_id, stamp.join(",")))
     }
 

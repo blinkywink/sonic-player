@@ -22,7 +22,7 @@ global Theme {
     out property <color> danger: #e5484d;
     out property <color> hairline: #e8eef41a;
     out property <color> selected: #e8eef41c;
-    out property <brush> glass: @linear-gradient(180deg, #1e2b49eb 0%, #18233ce0 100%);
+    out property <brush> glass: @linear-gradient(180deg, #1e2b49f8 0%, #18233cf5 100%);
 }
 
 component Label inherits Text {
@@ -183,8 +183,8 @@ component TextButton inherits Rectangle {
 component DownloadRow inherits Rectangle {
     in property <SlskDownloadItem> item;
     callback action(string);
-    property <bool> active: root.item.status != "done" && root.item.status != "partial" && root.item.status != "failed";
-    property <bool> can-cancel: root.active && root.item.status != "adding" && root.item.id != "";
+    property <bool> active: root.item.status != "done" && root.item.status != "looking" && root.item.status != "partial" && root.item.status != "failed";
+    property <bool> can-cancel: (root.active || root.item.status == "looking") && root.item.status != "adding" && root.item.id != "";
     property <bool> can-retry: root.item.id != "" && (root.item.status == "failed" || root.item.status == "partial");
     height: 66px;
     Cover { x: 12px; y: 9px; width: 48px; height: 48px; radius: 9px; art: root.item.cover; }
@@ -432,8 +432,6 @@ export component MobileApp inherits Window {
     callback clear-queue;
     callback shuffle-queue;
     // Songs matching the library search.
-    in property <[QueueItem]> song-hits;
-    callback play-song-hit(int);
     // 0 artist, 1 recently added, 2 album name, 3 newest release
     in property <int> sort;
     callback set-sort(int);
@@ -458,12 +456,11 @@ export component MobileApp inherits Window {
     in property <string> open-album-key;
     // Soulseek / Add music screen (screen 5).
     in-out property <string> slsk-query;
-    in property <int> slsk-kind;
     in property <bool> slsk-searching;
     in property <string> slsk-status;
     in property <[SlskItem]> slsk-results;
     in property <[SlskDownloadItem]> slsk-downloads;
-    callback slsk-search(string, int);
+    callback slsk-search(string);
     callback slsk-download(int);
     callback slsk-refresh-downloads;
     in property <int> slsk-active;
@@ -499,8 +496,11 @@ export component MobileApp inherits Window {
     property <length> tab-height: 58px + root.tab-gap + 8px;
     property <length> mini-height: root.has-track ? 72px : 0px;
     // While the on-screen keyboard is up, pages end at its top edge.
-    property <length> keyboard: root.virtual-keyboard-size.height;
+    // A closed keyboard keeps its size and only moves below the screen, so where it is counts.
+    property <length> keyboard: root.virtual-keyboard-size.height > 0px ? clamp(root.height - root.virtual-keyboard-position.y, 0px, root.height) : 0px;
     property <length> content-bottom: max(root.keyboard, root.tab-height + root.mini-height);
+    // Lists run on behind the floating bars; this much room at their end brings the last row above them.
+    property <length> list-end: max(0px, root.tab-height + root.mini-height - root.keyboard);
 
     // Swipe back from an album, and the full-screen player.
     property <length> back-drag: 0px;
@@ -515,7 +515,7 @@ export component MobileApp inherits Window {
 
     // ---- Library: search, then albums A–Z by artist ----
     library := Rectangle {
-        y: 0; height: parent.height - root.content-bottom;
+        y: 0; height: parent.height - root.keyboard;
         visible: root.screen == 0 || (root.screen == 1 && root.back-drag > 0px);
         // Search + small + button to add music from Soulseek.
         Rectangle {
@@ -568,43 +568,28 @@ export component MobileApp inherits Window {
                 Pill { width: 190px; label: "Open Settings"; filled: true; clicked => { root.screen = 3; } }
             }
         }
-        if root.albums.length > 0 && root.album-rows.length == 0 && root.song-hits.length == 0: VerticalLayout {
+        if root.albums.length > 0 && root.album-rows.length == 0: VerticalLayout {
             x: 32px; y: root.top-inset + 110px; width: parent.width - 64px; spacing: 16px; alignment: start;
             Text { text: "Nothing in your library matches “" + search-input.text + "”."; wrap: word-wrap; color: Theme.muted; font-size: 16px; horizontal-alignment: center; }
             HorizontalLayout {
                 alignment: center;
                 Pill {
                     width: 190px; label: "Find it to add"; icon: @image-url("icons/plus.svg");
-                    clicked => { root.slsk-query = search-input.text; search-input.clear-focus(); root.screen = 5; root.slsk-search(root.slsk-query, root.slsk-kind); }
+                    clicked => { root.slsk-query = search-input.text; search-input.clear-focus(); root.screen = 5; root.slsk-search(root.slsk-query); }
                 }
             }
         }
-        // Songs that match the search, above the albums.
-        if root.song-hits.length > 0: Rectangle {
-            x: 16px; y: root.top-inset + 56px; width: parent.width - 32px; height: root.song-hits.length * 56px;
-            border-radius: 16px; background: Theme.surface; clip: true;
-            for hit[index] in root.song-hits: Rectangle {
-                y: index * 56px; height: 56px;
-                background: hit-touch.pressed ? Theme.hairline : transparent;
-                accessible-role: button; accessible-label: "Play " + hit.title;
-                accessible-action-default => { root.play-song-hit(index); }
-                Cover { x: 8px; y: 8px; width: 40px; height: 40px; radius: 8px; art: hit.art; }
-                Label { x: 58px; y: 9px; width: parent.width - 58px - 44px; height: 20px; text: hit.title; font-size: 15px; font-weight: 600; }
-                Label { x: 58px; y: 30px; width: parent.width - 58px - 44px; height: 16px; text: hit.artist; font-size: 12px; color: Theme.muted; }
-                Icon { x: parent.width - 34px; y: 19px; width: 18px; height: 18px; source: @image-url("icons/play.svg"); colorize: Theme.accent-text; }
-                hit-touch := TouchArea { clicked => { search-input.clear-focus(); root.play-song-hit(index); } }
-            }
-        }
         grid := ListView {
-            y: root.top-inset + 56px + (root.song-hits.length > 0 ? root.song-hits.length * 56px + 14px : 0px); height: parent.height - self.y;
+            y: root.top-inset + 56px; height: parent.height - self.y;
             property <int> cols: max(2, min(4, root.columns));
             property <length> gap: self.cols >= 4 ? 10px : 14px;
             property <length> side: 16px;
             property <length> tile: (self.visible-width - 2 * self.side - (self.cols - 1) * self.gap) / self.cols;
             property <length> title-size: self.cols == 2 ? 14px : self.cols == 3 ? 13px : 11px;
             property <length> row-height: self.tile + (self.cols == 2 ? 54px : self.cols == 3 ? 48px : 42px);
+            // (The last row is empty: room to scroll clear of the bars.)
             for row in root.album-rows: Rectangle {
-                height: grid.row-height;
+                height: row.items.length == 0 ? root.list-end : grid.row-height;
                 for item[column] in row.items: tile := Rectangle {
                     property <AlbumItem> album: root.albums[item];
                     // Held long enough to open the menu (the tap then doesn't open the album).
@@ -660,7 +645,7 @@ export component MobileApp inherits Window {
 
     // ---- Album (swipe from the left edge to go back) ----
     if root.screen == 1: album-view := Rectangle {
-        x: root.back-drag; y: 0; width: parent.width; height: parent.height - root.content-bottom;
+        x: root.back-drag; y: 0; width: parent.width; height: parent.height - root.keyboard;
         background: Theme.background;
         drop-shadow-color: root.back-drag > 0px ? #00000080 : transparent; drop-shadow-blur: 24px;
         animate x { duration: root.back-dragging ? 0ms : 220ms; easing: ease-out; }
@@ -786,7 +771,7 @@ export component MobileApp inherits Window {
 
     // ---- Queue (swipe a song left to remove it) ----
     if root.screen == 2: Rectangle {
-        y: 0; height: parent.height - root.content-bottom;
+        y: 0; height: parent.height - root.keyboard;
         if root.queue.length == 0: VerticalLayout {
             x: 32px; y: parent.height * 0.38; width: parent.width - 64px; spacing: 14px; alignment: start;
             Rectangle { height: 36px; Icon { width: 34px; height: 34px; source: @image-url("icons/queue.svg"); colorize: Theme.muted; } }
@@ -866,14 +851,14 @@ export component MobileApp inherits Window {
                 }
               }
             }
-            Rectangle { height: 24px; }
+            Rectangle { height: 24px + root.list-end; }
           }
         }
     }
 
     // ---- Settings ----
     if root.screen == 3: Rectangle {
-        y: 0; height: parent.height - root.content-bottom;
+        y: 0; height: parent.height - root.keyboard;
         settings-scroll := Flickable {
             y: root.top-inset; height: parent.height - root.top-inset;
             content-height: settings-page.preferred-height;
@@ -981,7 +966,7 @@ export component MobileApp inherits Window {
                 }
             }
             Text { text: "Sonic " + root.app-version; color: Theme.muted; font-size: 12px; horizontal-alignment: center; }
-            Rectangle { height: 28px; }
+            Rectangle { height: 28px + root.list-end; }
           }
         }
     }
@@ -1035,42 +1020,9 @@ export component MobileApp inherits Window {
         }
     }
 
-    // ---- Mini player (tap for the full player) ----
-    if root.has-track: Rectangle {
-        x: 14px; width: parent.width - 28px; height: 64px;
-        y: parent.height - root.tab-height - self.height;
-        border-radius: 20px; background: Theme.glass; border-width: 1px; border-color: Theme.hairline;
-        drop-shadow-color: #00000066; drop-shadow-blur: 24px; drop-shadow-offset-y: 6px;
-        clip: true;
-        TouchArea { clicked => { root.player-open = true; } }
-        HorizontalLayout {
-            padding-left: 8px; padding-right: 6px; padding-top: 8px; padding-bottom: 10px; spacing: 10px;
-            Cover { width: 46px; art: root.now-art; radius: 10px; }
-            VerticalLayout {
-                horizontal-stretch: 1; alignment: center; spacing: 1px;
-                Label { text: root.now-title; font-size: 15px; font-weight: 600; height: 20px; }
-                Label { text: root.now-artist; font-size: 13px; color: Theme.muted; height: 17px; }
-            }
-            RoundButton { width: 42px; label: root.playing ? "Pause" : "Play"; icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); icon-size: 22px; clicked => { root.toggle-play(); } }
-            RoundButton { width: 40px; label: "Next"; icon: @image-url("icons/next.svg"); icon-size: 18px; clicked => { root.next(); } }
-        }
-        // Progress: a short line inset from the rounded corners.
-        Rectangle {
-            x: 22px; y: parent.height - 5px; width: parent.width - 44px; height: 2px; border-radius: 1px; background: Theme.hairline;
-            Rectangle { x: 0; width: parent.width * clamp(root.position / max(1, root.duration), 0, 1); background: Theme.text.transparentize(0.2); border-radius: 1px; }
-        }
-    }
-
-    // Taps just beside or below the tab bar count for the icon above them.
-    HorizontalLayout {
-        x: 0; width: parent.width;
-        y: parent.height - root.tab-gap - 58px; height: root.tab-gap + 58px;
-        for target in [0, 4, 2, 3]: TouchArea { clicked => { root.screen = target; } }
-    }
-
     // ---- Add music (Soulseek via jam server) ----
     if root.screen == 5: Rectangle {
-        y: 0; height: parent.height - root.content-bottom;
+        y: 0; height: parent.height - root.keyboard;
         background: Theme.background;
         RoundButton {
             x: 14px; y: root.top-inset + 4px; width: 40px; height: 40px;
@@ -1088,7 +1040,7 @@ export component MobileApp inherits Window {
                 x: 43px; width: parent.width - 43px - (self.text == "" ? 16px : 128px); height: parent.height;
                 vertical-alignment: center; color: Theme.text; font-size: 16px; single-line: true;
                 text <=> root.slsk-query;
-                accepted => { self.clear-focus(); if self.text != "" && !root.slsk-searching { root.slsk-search(self.text, root.slsk-kind); } }
+                accepted => { self.clear-focus(); if self.text != "" && !root.slsk-searching { root.slsk-search(self.text); } }
             }
             if slsk-input.text == "": Text {
                 x: 43px; height: parent.height; vertical-alignment: center;
@@ -1101,20 +1053,15 @@ export component MobileApp inherits Window {
             }
             if slsk-input.text != "": Pill {
                 x: parent.width - self.width - 5px; y: 5px; width: 82px; height: 36px; filled: true; label: "Search";
-                clicked => { if !root.slsk-searching { slsk-input.clear-focus(); root.slsk-search(slsk-input.text, root.slsk-kind); } }
+                clicked => { if !root.slsk-searching { slsk-input.clear-focus(); root.slsk-search(slsk-input.text); } }
             }
         }
-        Segmented {
-            x: 16px; y: root.top-inset + 112px; width: parent.width - 32px;
-            options: ["All", "Albums", "Songs"]; current: root.slsk-kind;
-            chosen(index) => { slsk-input.clear-focus(); root.slsk-search(slsk-input.text, index); }
-        }
         slsk-scroll := Flickable {
-            y: root.top-inset + 158px; height: parent.height - self.y;
+            y: root.top-inset + 114px; height: parent.height - self.y;
             content-height: slsk-body.preferred-height;
             slsk-body := VerticalLayout {
                 width: slsk-scroll.width;
-                padding-left: 16px; padding-right: 16px; padding-top: 4px; padding-bottom: 24px; spacing: 12px;
+                padding-left: 16px; padding-right: 16px; padding-top: 4px; padding-bottom: 24px + root.list-end; spacing: 12px;
                 if root.slsk-downloads.length > 0: Rectangle {
                     border-radius: 20px; background: Theme.surface; clip: true;
                     VerticalLayout {
@@ -1141,7 +1088,7 @@ export component MobileApp inherits Window {
                         if !root.slsk-searching: Icon { width: 30px; height: 30px; source: @image-url("icons/music.svg"); colorize: Theme.muted; }
                     }
                     Text {
-                        text: root.slsk-searching ? "Searching…" : root.slsk-status != "" ? root.slsk-status : "Find an album or song and it's added to your Plex library.";
+                        text: root.slsk-searching ? "Searching…" : root.slsk-status != "" ? root.slsk-status : "Find an album and it's added to your Plex library.";
                         font-size: 15px; color: Theme.muted; wrap: word-wrap; horizontal-alignment: center;
                     }
                 }
@@ -1181,8 +1128,47 @@ export component MobileApp inherits Window {
 
     // Swipe in from the left edge to leave Add music.
     if root.screen == 5: TouchArea {
-        x: 0; width: 20px; y: root.top-inset + 158px; height: parent.height - root.content-bottom - self.y;
+        x: 0; width: 20px; y: root.top-inset + 114px; height: parent.height - root.content-bottom - self.y;
         moved => { if self.mouse-x - self.pressed-x > 60px { root.screen = 0; } }
+    }
+
+    // Lists fade out towards the bottom edge, behind the floating bars.
+    if root.list-end > 0px: Rectangle {
+        y: parent.height - self.height; height: root.tab-height + root.mini-height + 12px;
+        background: @linear-gradient(180deg, Theme.background.transparentize(1) 0%, Theme.background.transparentize(0.35) 45%, Theme.background 100%);
+    }
+
+    // ---- Mini player (tap for the full player) ----
+    if root.has-track: Rectangle {
+        x: 14px; width: parent.width - 28px; height: 64px;
+        y: parent.height - root.tab-height - self.height;
+        border-radius: 20px; background: Theme.glass; border-width: 1px; border-color: Theme.hairline;
+        drop-shadow-color: #00000066; drop-shadow-blur: 24px; drop-shadow-offset-y: 6px;
+        clip: true;
+        TouchArea { clicked => { root.player-open = true; } }
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 6px; padding-top: 8px; padding-bottom: 10px; spacing: 10px;
+            Cover { width: 46px; art: root.now-art; radius: 10px; }
+            VerticalLayout {
+                horizontal-stretch: 1; alignment: center; spacing: 1px;
+                Label { text: root.now-title; font-size: 15px; font-weight: 600; height: 20px; }
+                Label { text: root.now-artist; font-size: 13px; color: Theme.muted; height: 17px; }
+            }
+            RoundButton { width: 42px; label: root.playing ? "Pause" : "Play"; icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg"); icon-size: 22px; clicked => { root.toggle-play(); } }
+            RoundButton { width: 40px; label: "Next"; icon: @image-url("icons/next.svg"); icon-size: 18px; clicked => { root.next(); } }
+        }
+        // Progress: a short line inset from the rounded corners.
+        Rectangle {
+            x: 22px; y: parent.height - 5px; width: parent.width - 44px; height: 2px; border-radius: 1px; background: Theme.hairline;
+            Rectangle { x: 0; width: parent.width * clamp(root.position / max(1, root.duration), 0, 1); background: Theme.text.transparentize(0.2); border-radius: 1px; }
+        }
+    }
+
+    // Taps just beside or below the tab bar count for the icon above them.
+    HorizontalLayout {
+        x: 0; width: parent.width;
+        y: parent.height - root.tab-gap - 58px; height: root.tab-gap + 58px;
+        for target in [0, 4, 2, 3]: TouchArea { clicked => { root.screen = target; } }
     }
 
     // ---- Tab bar: a floating glass capsule, icons only ----

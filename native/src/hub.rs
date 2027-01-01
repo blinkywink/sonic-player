@@ -67,11 +67,19 @@ pub struct SlskDownload {
     /// What to show under the title ("3 of 12 songs · 1.2 MB/s").
     #[serde(default)]
     pub detail: String,
+    /// Has most of it, and the hub keeps searching for the rest by itself.
+    #[serde(default)]
+    pub looking: bool,
 }
 
 impl SlskDownload {
     pub fn finished(&self) -> bool {
         matches!(self.status.as_str(), "done" | "partial" | "failed")
+    }
+
+    /// The status for the download list, where "looking" can be stopped.
+    pub fn shown_status(&self) -> &str {
+        if self.looking { "looking" } else { &self.status }
     }
 
     /// Who it's by and how it's going, on one line.
@@ -173,16 +181,16 @@ fn error_text(resp: reqwest::blocking::Response) -> String {
     format!("Server returned HTTP {}", status.as_u16())
 }
 
-pub fn search(candidates: &[String], token: &str, query: &str, kind: &str) -> Result<Vec<SlskResult>> {
+pub fn search(candidates: &[String], token: &str, query: &str) -> Result<Vec<SlskResult>> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let base = find_base(candidates)
         .context("Can't reach the jam server. Check the address in Settings.")?;
-    let resp = client(40)
+    let resp = client(70)
         .get(format!("{base}/slsk/search"))
-        .query(&[("q", query), ("kind", kind)])
+        .query(&[("q", query), ("kind", "album")])
         .header("X-Plex-Token", token)
         .send()
         .context("Couldn't search Soulseek through the jam server")?;
@@ -313,16 +321,53 @@ fn rewrite_itunes_size(url: &str, size: u32) -> String {
     }
 }
 
+/// A picture from the web. A slow or busy server gets two more chances.
 pub fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
+    static HTTP: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
-    let resp = client(10).get(url).send().ok()?.error_for_status().ok()?;
-    let bytes = resp.bytes().ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return None;
+    let http = HTTP.get_or_init(|| client(12));
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(600 * attempt));
+        }
+        let answer = http.get(url).send();
+        if let Ok(resp) = &answer
+            && resp.status().is_client_error()
+            && resp.status().as_u16() != 429
+        {
+            return None; // not there: asking again won't help
+        }
+        let Ok(resp) = answer.and_then(|resp| resp.error_for_status()) else { continue };
+        if let Ok(bytes) = resp.bytes() {
+            return (bytes.len() <= 8 * 1024 * 1024).then(|| bytes.to_vec());
+        }
     }
-    Some(bytes.to_vec())
+    None
+}
+
+/// Loads search results' covers a few at a time, top ones first, and hands each to `done`.
+pub fn load_covers(items: &[SlskResult], done: impl Fn(usize, Vec<u8>) + Send + Clone + 'static) {
+    let waiting: std::collections::VecDeque<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.cover.is_empty())
+        .map(|(index, item)| (index, item.cover.clone()))
+        .collect();
+    let waiting = std::sync::Arc::new(std::sync::Mutex::new(waiting));
+    for _ in 0..6 {
+        let (waiting, done) = (waiting.clone(), done.clone());
+        std::thread::spawn(move || {
+            loop {
+                let next = waiting.lock().ok().and_then(|mut list| list.pop_front());
+                let Some((index, url)) = next else { return };
+                if let Some(bytes) = fetch_image_bytes(&url) {
+                    done(index, bytes);
+                }
+            }
+        });
+    }
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -355,4 +400,15 @@ mod tests {
         assert!(!owned.has(&item("album", "First Light (Deluxe)", "Example Band")));
         assert!(!owned.has(&item("album", "First Light", "Somebody Else")));
     }
+}
+
+/// Whether Plex has a newer cover than the saved file. The number that ends a cover's
+/// address is when Plex last changed it.
+pub fn cover_outdated(file: &std::path::Path, thumb: &str) -> bool {
+    let changed: u64 = thumb.rsplit('/').next().and_then(|stamp| stamp.parse().ok()).unwrap_or(0);
+    let saved = std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    saved.is_some_and(|saved| saved.as_secs() < changed)
 }

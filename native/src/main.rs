@@ -268,6 +268,8 @@ struct State {
     /// Search results you pressed Get on, and their downloads.
     slsk_asked: HashMap<usize, String>,
     slsk_active: usize,
+    /// Something still searches for missing songs.
+    slsk_looking: bool,
     /// Downloads already known to have ended (None before the first list).
     slsk_ended: Option<HashSet<String>>,
     slsk_dl_ids: Vec<String>,
@@ -589,7 +591,7 @@ impl State {
         } else {
             folders.iter().map(|path| path.display().to_string()).collect()
         };
-        self.save(ui, "Saved the local music folders.");
+        self.save(ui);
         self.publish_local_folders(ui);
         if ui.get_local_enabled() {
             self.scan_local(ui, tx);
@@ -736,16 +738,15 @@ impl State {
         }
     }
 
-    fn save(&mut self, ui: &Sonic, message: &str) {
+    fn save(&mut self, ui: &Sonic) {
         self.capture_preferences(ui);
         if !self.can_save {
             ui.set_notice(
                 "Your saved data couldn't be read, so changes only last until Sonic closes.".into(),
             );
         } else {
-            match library::save(&self.data) {
-                Ok(()) => ui.set_notice(message.into()),
-                Err(error) => ui.set_playback_error(format!("Couldn't save: {error}").into()),
+            if let Err(error) = library::save(&self.data) {
+                ui.set_playback_error(format!("Couldn't save: {error}").into());
             }
         }
     }
@@ -921,7 +922,6 @@ impl State {
         self.queue_edited = false;
         // publish_queue also cancels a preloaded hand-off to the removed next track.
         self.publish_queue(ui);
-        ui.set_notice("Up next cleared".into());
     }
 
     fn present_queued_track(&mut self, ui: &Sonic) {
@@ -1060,9 +1060,8 @@ impl State {
             return;
         }
         playlist.items.extend(added);
-        let message = format!("Added to {}", playlist.name);
         self.publish_playlists(ui);
-        self.save(ui, &message);
+        self.save(ui);
     }
 
     fn refresh_theme(&self, ui: &Sonic) {
@@ -1154,7 +1153,6 @@ impl State {
                     self.present_queued_track(ui);
                 }
                 self.publish_queue(ui);
-                ui.set_notice("Added to queue".into());
             }
             2 => {
                 fastrand::shuffle(&mut tracks);
@@ -1428,7 +1426,6 @@ impl State {
             self.start(ui, tx, index);
         } else if finished {
             self.queue_ended = true;
-            ui.set_notice("End of queue".into());
         }
     }
 
@@ -1521,7 +1518,6 @@ impl State {
         ui.set_position(0.0);
         ui.set_total("0:00".into());
         ui.set_elapsed("0:00".into());
-        ui.set_notice("Queue cleared".into());
         self.publish_queue(ui);
     }
 
@@ -1891,6 +1887,14 @@ impl State {
                         self.missing_art.clear();
                         self.sync_library(plex.clone(), &albums, tx);
                         self.start_jam(&plex, tx);
+                        // Covers that changed on Plex load again.
+                        for album in &albums {
+                            if cover_file(&album.rating_key).is_some_and(|f| hub::cover_outdated(&f, &album.thumb)) {
+                                remove_cover_file(&album.rating_key);
+                                self.artwork.remove(&album.rating_key);
+                                self.track_art_changed = true;
+                            }
+                        }
                         let changed = self.plex_albums != albums;
                         self.apply_plex_connection(ui, plex);
                         self.publish_plex_libraries(ui);
@@ -2086,19 +2090,13 @@ impl State {
                             if count == 0 {
                                 "Nothing found. Try fewer words or another spelling.".into()
                             } else {
-                                format!("{count} result{}", if count == 1 { "" } else { "s" }).into()
+                                format!("{count} album{}", if count == 1 { "" } else { "s" }).into()
                             },
                         );
-                        for (i, item) in self.slsk_items.iter().enumerate() {
-                            if !item.cover.is_empty() {
-                                let (url, tx) = (item.cover.clone(), tx.clone());
-                                thread::spawn(move || {
-                                    let art = hub::fetch_image_bytes(&url)
-                                        .and_then(|bytes| decode_cover_at_size(&bytes, 160));
-                                    let _ = tx.send(Event::SlskCover(generation, i, art));
-                                });
-                            }
-                        }
+                        let tx = tx.clone();
+                        hub::load_covers(&self.slsk_items, move |i, bytes| {
+                            let _ = tx.send(Event::SlskCover(generation, i, decode_cover_at_size(&bytes, 160)));
+                        });
                     }
                     Err(err) => {
                         ui.set_slsk_status(err.to_string().into());
@@ -2167,7 +2165,6 @@ impl State {
                             self.filter(&q);
                         }
                         self.save_tracks();
-                        ui.set_notice("Song deleted from Plex.".into());
                     } else {
                         self.plex_albums.retain(|a| a.rating_key != album_key);
                         self.loaded_tracks.remove(&album_key);
@@ -2179,7 +2176,6 @@ impl State {
                         self.save_albums();
                         self.save_tracks();
                         self.rebuild_library(ui);
-                        ui.set_notice("Album deleted from Plex.".into());
                     }
                 }
                 Err(err) => {
@@ -2260,7 +2256,6 @@ impl State {
                     }
                     self.track_art_changed = true;
                     ui.set_cover_picker_open(false);
-                    ui.set_notice("Updated album cover on Plex!".into());
                 }
                 Err(err) => {
                     ui.set_cover_picker_status(format!("Couldn't update cover: {err}").into());
@@ -2409,7 +2404,6 @@ impl State {
                             self.missing_skips = 0;
                             ui.set_playback_error(format!("These songs aren't {place} anymore.").into());
                         } else {
-                            ui.set_notice(format!("That song isn't {place} anymore; skipped it.").into());
                             self.start(ui, tx, next % self.queue.len());
                         }
                     }
@@ -2474,7 +2468,6 @@ impl State {
             self.started_at = None;
             self.start(ui, tx, self.current);
             self.stall_restarts = restarts;
-            ui.set_notice("Reconnecting…".into());
         }
         if playing && self.last_ping.elapsed() > Duration::from_secs(30) {
             self.last_ping = Instant::now();
@@ -2597,7 +2590,7 @@ impl State {
                 id: dl.id.as_str().into(),
                 title: dl.title.as_str().into(),
                 detail: dl.line().into(),
-                status: dl.status.as_str().into(),
+                status: dl.shown_status().into(),
                 percent: dl.percent,
                 cover: self.slsk_covers.get(&dl.cover).cloned().unwrap_or_default(),
             })
@@ -2615,8 +2608,9 @@ impl State {
             self.slsk_dl_ids = ids;
         }
         self.slsk_active = list.iter().filter(|dl| !dl.finished()).count();
+        self.slsk_looking = list.iter().any(|dl| dl.looking);
         ui.set_slsk_active(self.slsk_active as i32);
-        ui.set_slsk_finished(list.iter().any(hub::SlskDownload::finished));
+        ui.set_slsk_finished(list.iter().any(|dl| dl.finished() && !dl.looking));
 
         // Keep the buttons in the search results in step.
         for (&index, id) in &self.slsk_asked {
@@ -2634,17 +2628,10 @@ impl State {
             }
         }
 
-        // Something just ended: say so, and bring new music into the library.
+        // Something just ended: bring new music into the library.
         let ended: HashSet<String> = list.iter().filter(|dl| dl.finished()).map(|dl| dl.id.clone()).collect();
         if let Some(before) = self.slsk_ended.replace(ended) {
             let new: Vec<_> = list.iter().filter(|dl| dl.finished() && !before.contains(&dl.id)).collect();
-            if let Some(dl) = new.first() {
-                ui.set_notice(match dl.status.as_str() {
-                    "failed" => format!("“{}” couldn't be downloaded", dl.title).into(),
-                    "partial" => format!("Most of “{}” is in your library", dl.title).into(),
-                    _ => format!("“{}” is in your library", dl.title).into(),
-                });
-            }
             if new.iter().any(|dl| dl.status != "failed")
                 && let Some(plex) = self.plex.clone()
             {
@@ -4053,6 +4040,7 @@ fn main() -> Result<()> {
         slsk_poll_gen: 0,
         slsk_asked: HashMap::new(),
         slsk_active: 0,
+        slsk_looking: false,
         slsk_ended: None,
         slsk_dl_ids: Vec::new(),
         slsk_covers: HashMap::new(),
@@ -4440,7 +4428,7 @@ fn main() -> Result<()> {
             ui.set_local_enabled(!ui.get_local_enabled());
             let mut state = state.borrow_mut();
             if ui.get_local_enabled() {
-                state.save(&ui, "Local files enabled");
+                state.save(&ui);
                 state.scan_local(&ui, &tx);
             } else {
                 if ui.get_selected_key().as_str().starts_with("local-album:") {
@@ -4455,7 +4443,7 @@ fn main() -> Result<()> {
                     .retain(|key, _| !key.starts_with("local-album:"));
                 state.rebuild_library(&ui);
                 ui.set_local_status("".into());
-                state.save(&ui, "Local files disabled");
+                state.save(&ui);
             }
         }
     });
@@ -4833,7 +4821,6 @@ fn main() -> Result<()> {
                         state.stop_playback(&ui);
                         state.current = row - 1;
                         state.queue_ended = true;
-                        ui.set_notice("End of queue".into());
                     }
                 } else if row < state.current {
                     state.current -= 1;
@@ -4957,7 +4944,7 @@ fn main() -> Result<()> {
             ui.set_playlist_target(index);
             ui.set_creating_playlist(false);
             state.publish_playlists(&ui);
-            state.save(&ui, "Playlist created");
+            state.save(&ui);
         }
     });
     ui.on_rename_playlist({
@@ -4975,7 +4962,7 @@ fn main() -> Result<()> {
             {
                 playlist.name = name.trim().to_owned();
                 state.publish_playlists(&ui);
-                state.save(&ui, "Playlist renamed");
+                state.save(&ui);
             }
         }
     });
@@ -5001,7 +4988,7 @@ fn main() -> Result<()> {
                 ui.set_playlist_target(ui.get_playlist_target() - 1);
             }
             state.publish_playlists(&ui);
-            state.save(&ui, "Playlist deleted");
+            state.save(&ui);
         }
     });
     ui.on_add_to_playlist({
@@ -5054,7 +5041,7 @@ fn main() -> Result<()> {
             {
                 playlist.cover = encoded;
                 state.publish_playlists(&ui);
-                state.save(&ui, "Playlist cover saved");
+                state.save(&ui);
             }
         }
     });
@@ -5117,7 +5104,7 @@ fn main() -> Result<()> {
             {
                 playlist.items.remove(row as usize);
                 state.select_playlist(&ui, index);
-                state.save(&ui, "Removed from playlist");
+                state.save(&ui);
             }
         }
     });
@@ -5135,7 +5122,7 @@ fn main() -> Result<()> {
                 let item = playlist.items.remove(from);
                 playlist.items.insert(to, item);
                 state.select_playlist(&ui, index);
-                state.save(&ui, "Playlist order saved");
+                state.save(&ui);
             }
         }
     });
@@ -5147,7 +5134,7 @@ fn main() -> Result<()> {
                 ui.set_theme_value(format!("#{r:02x}{g:02x}{b:02x}").into());
                 let mut state = state.borrow_mut();
                 state.refresh_theme(&ui);
-                state.save(&ui, "Theme saved");
+                state.save(&ui);
             } else {
                 ui.set_notice("Enter a color such as #204070.".into());
             }
@@ -5207,7 +5194,7 @@ fn main() -> Result<()> {
     });
     ui.on_slsk_search({
         let (state, weak, tx) = (state.clone(), ui.as_weak(), tx.clone());
-        move |query, kind| {
+        move |query| {
             let Some(ui) = weak.upgrade() else { return };
             let query = query.trim().to_owned();
             if query.is_empty() {
@@ -5225,18 +5212,12 @@ fn main() -> Result<()> {
             }
             state.slsk_gen += 1;
             let generation = state.slsk_gen;
-            let kind_str = match kind {
-                1 => "album",
-                2 => "track",
-                _ => "all",
-            };
-            ui.set_slsk_kind(kind);
             ui.set_slsk_searching(true);
             ui.set_slsk_status("Searching Soulseek and looking up covers…".into());
             let token = plex.account_token();
             let tx = tx.clone();
             thread::spawn(move || {
-                let result = hub::search(&candidates, &token, &query, kind_str);
+                let result = hub::search(&candidates, &token, &query);
                 let _ = tx.send(Event::SlskSearch(generation, result));
             });
         }
@@ -5455,7 +5436,7 @@ fn main() -> Result<()> {
                     chosen
                 };
                 state.publish_plex_libraries(&ui);
-                state.save(&ui, "Music libraries saved");
+                state.save(&ui);
             }
             // Reload albums from the new selection.
             ui.invoke_refresh_library();
@@ -5485,7 +5466,7 @@ fn main() -> Result<()> {
             state.lyrics_cache.retain(|_, lines| lines.is_some());
             state.lyrics_failed.clear();
             state.lyrics_key.clear();
-            state.save(&ui, "Lyrics setting saved");
+            state.save(&ui);
         }
     });
     ui.on_toggle_normalizer({
@@ -5711,7 +5692,7 @@ fn main() -> Result<()> {
             let Ok(mut state) = state.try_borrow_mut() else { return };
             ui.set_jam_avatar(avatar_image(&avatar));
             state.data.preferences.jam_avatar = avatar.clone();
-            state.save(&ui, "Saved your jam picture.");
+            state.save(&ui);
             if let Some(jam) = &state.jam {
                 jam.set_me(jam_name(ui.get_jam_name().as_str()), avatar);
             }
@@ -5723,7 +5704,7 @@ fn main() -> Result<()> {
             let Some(ui) = weak.upgrade() else { return };
             let Ok(mut state) = state.try_borrow_mut() else { return };
             let server_changed = state.data.preferences.jam_server != ui.get_jam_server().trim();
-            state.save(&ui, "Saved your listen together settings.");
+            state.save(&ui);
             if server_changed {
                 // Reconnect through the new address, forgetting the old jam.
                 state.end_jam(&ui);
@@ -5743,7 +5724,7 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             desktop::set_close_to_tray(ui.get_close_to_tray());
             if let Ok(mut state) = state.try_borrow_mut() {
-                state.save(&ui, "Saved window settings.");
+                state.save(&ui);
             }
         }
     });
@@ -5757,7 +5738,7 @@ fn main() -> Result<()> {
                 .and_then(|i| state.audio_devices.get(i).cloned())
                 .unwrap_or_default();
             state.data.preferences.audio_device = name;
-            state.save(&ui, "Saved the output device.");
+            state.save(&ui);
             state.follow_output(&ui, &tx);
         }
     });
@@ -5770,7 +5751,7 @@ fn main() -> Result<()> {
                 return;
             }
             let Ok(mut state) = state.try_borrow_mut() else { return };
-            state.save(&ui, "Saved the Plex address.");
+            state.save(&ui);
             if ui.get_connecting() {
                 return;
             }
@@ -5973,6 +5954,7 @@ fn main() -> Result<()> {
             (true, true) => 2,
             (true, false) => 4,
             (false, true) => 8,
+            (false, false) if state.slsk_looking => 60,
             (false, false) if state.slsk_ended.is_none() => 30,
             _ => u64::MAX,
         };

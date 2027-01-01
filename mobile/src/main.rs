@@ -355,8 +355,6 @@ struct App {
     /// Album indices shown in each grid row (after search).
     rows: Vec<Vec<usize>>,
     query: String,
-    /// Songs matching the search: album key and place in its track list.
-    song_hits: Vec<(String, usize)>,
     tracks: HashMap<String, Vec<Entry>>,
     open_album: String,
     art: HashMap<String, Image>,
@@ -466,6 +464,8 @@ struct App {
     slsk_asked: HashMap<usize, String>,
     /// Downloads still going, and the ones known to have ended (None before the first look).
     slsk_active: usize,
+    /// Something still searches for missing songs.
+    slsk_looking: bool,
     slsk_ended: Option<HashSet<String>>,
     slsk_dl_ids: Vec<String>,
     slsk_covers: HashMap<String, Image>,
@@ -501,52 +501,38 @@ impl App {
     fn publish_rows(&mut self, ui: &MobileApp) {
         let columns = self.settings.columns.clamp(2, 4) as usize;
         let query = self.query.trim().to_lowercase();
-        let visible: Vec<usize> = (0..self.albums.len())
-            .filter(|&index| {
-                let album = &self.albums[index];
-                query.is_empty()
-                    || album.title.to_lowercase().contains(&query)
-                    || album.parent_title.to_lowercase().contains(&query)
-            })
-            .collect();
-        // Songs by name, best matches first (names that start with it, then shorter ones).
-        self.song_hits.clear();
-        if query.chars().count() >= 2 {
-            let mut hits: Vec<(bool, usize, &str, usize)> = Vec::new();
-            for (album, tracks) in &self.tracks {
-                for (index, track) in tracks.iter().enumerate() {
-                    let title = track.title.to_lowercase();
-                    if title.contains(&query) {
-                        hits.push((!title.starts_with(&query), title.len(), album, index));
-                    }
-                }
+        // A song's name finds the album it's on.
+        let with_song: std::collections::HashSet<&str> = if query.chars().count() < 2 {
+            Default::default()
+        } else {
+            self.tracks
+                .iter()
+                .filter(|(_, tracks)| tracks.iter().any(|track| track.title.to_lowercase().contains(&query)))
+                .map(|(album, _)| album.as_str())
+                .collect()
+        };
+        let (mut visible, mut by_song) = (Vec::new(), Vec::new());
+        for (index, album) in self.albums.iter().enumerate() {
+            if query.is_empty()
+                || album.title.to_lowercase().contains(&query)
+                || album.parent_title.to_lowercase().contains(&query)
+            {
+                visible.push(index);
+            } else if with_song.contains(album.rating_key.as_str()) {
+                by_song.push(index);
             }
-            hits.sort_unstable();
-            self.song_hits = hits.iter().take(3).map(|hit| (hit.2.to_owned(), hit.3)).collect();
         }
-        self.publish_song_hits(ui);
+        visible.extend(by_song);
         self.rows = visible.chunks(columns).map(<[usize]>::to_vec).collect();
         ui.set_columns(columns as i32);
+        // One empty row at the end leaves room to scroll clear of the floating bars.
+        let room = Vec::new();
         ui.set_album_rows(ModelRc::new(VecModel::from(
             self.rows
                 .iter()
+                .chain((!self.rows.is_empty()).then_some(&room))
                 .map(|row| AlbumRow {
                     items: ModelRc::new(VecModel::from(row.iter().map(|&i| i as i32).collect::<Vec<_>>())),
-                })
-                .collect::<Vec<_>>(),
-        )));
-    }
-
-    fn publish_song_hits(&self, ui: &MobileApp) {
-        ui.set_song_hits(ModelRc::new(VecModel::from(
-            self.song_hits
-                .iter()
-                .filter_map(|(album, index)| self.tracks.get(album)?.get(*index))
-                .map(|track| QueueItem {
-                    title: track.title.as_str().into(),
-                    artist: format!("{} · {}", track.artist(), track.parent_title).into(),
-                    art: self.cover_for(track),
-                    current: false,
                 })
                 .collect::<Vec<_>>(),
         )));
@@ -615,7 +601,7 @@ impl App {
                 id: dl.id.as_str().into(),
                 title: dl.title.as_str().into(),
                 detail: dl.line().into(),
-                status: dl.status.as_str().into(),
+                status: dl.shown_status().into(),
                 percent: dl.percent,
                 cover: self.slsk_covers.get(&dl.cover).cloned().unwrap_or_default(),
             })
@@ -633,8 +619,9 @@ impl App {
             self.slsk_dl_ids = ids;
         }
         self.slsk_active = list.iter().filter(|dl| !dl.finished()).count();
+        self.slsk_looking = list.iter().any(|dl| dl.looking);
         ui.set_slsk_active(self.slsk_active as i32);
-        ui.set_slsk_finished(list.iter().any(hub::SlskDownload::finished));
+        ui.set_slsk_finished(list.iter().any(|dl| dl.finished() && !dl.looking));
 
         // Keep the buttons in the search results in step.
         for (&index, id) in &self.slsk_asked {
@@ -652,17 +639,10 @@ impl App {
             }
         }
 
-        // Something just ended: say so, and bring new music into the library.
+        // Something just ended: bring new music into the library.
         let ended: HashSet<String> = list.iter().filter(|dl| dl.finished()).map(|dl| dl.id.clone()).collect();
         if let Some(before) = self.slsk_ended.replace(ended) {
             let new: Vec<_> = list.iter().filter(|dl| dl.finished() && !before.contains(&dl.id)).collect();
-            if let Some(dl) = new.first() {
-                ui.set_toast(match dl.status.as_str() {
-                    "failed" => format!("“{}” couldn't be downloaded", dl.title).into(),
-                    "partial" => format!("Most of “{}” is in your library", dl.title).into(),
-                    _ => format!("“{}” is in your library", dl.title).into(),
-                });
-            }
             if new.iter().any(|dl| dl.status != "failed")
                 && let Some(plex) = self.plex.clone()
             {
@@ -1194,7 +1174,6 @@ impl App {
         if tracks.is_empty() {
             return;
         }
-        let count = tracks.len();
         if self.queue.is_empty() || self.current >= self.queue.len() {
             self.play_list(ui, tracks, 0);
         } else {
@@ -1204,7 +1183,6 @@ impl App {
             self.fetch_lyrics(ui);
         }
         self.queue_edited = true;
-        ui.set_toast(if count == 1 { "Added to queue".into() } else { format!("Added {count} songs to queue").into() });
     }
 
     /// Puts songs right after the current one (or plays them when nothing is queued).
@@ -1221,7 +1199,6 @@ impl App {
         self.queue.splice(at..at, tracks);
         self.shuffled = true; // a mixed queue: level songs by track
         self.queue_changed(ui);
-        ui.set_toast("Plays next".into());
     }
 
     /// What comes after the current song changed by hand: whatever was lined up to
@@ -1769,6 +1746,16 @@ impl App {
                 if let Some(track) = self.restored.take() {
                     warm(&self.plex, &track);
                 }
+                // Covers that changed on Plex load again.
+                for album in &albums {
+                    if let Some(file) = cover_file(&album.rating_key)
+                        && hub::cover_outdated(&file, &album.thumb)
+                    {
+                        let _ = std::fs::remove_file(file);
+                        self.art.remove(&album.rating_key);
+                        self.art_order.retain(|key| key != &album.rating_key);
+                    }
+                }
                 self.albums = albums;
                 self.publish_libraries(ui);
                 self.publish_albums(ui);
@@ -1967,19 +1954,13 @@ impl App {
                             if count == 0 {
                                 "Nothing found. Try fewer words or another spelling.".into()
                             } else {
-                                format!("{count} result{}", if count == 1 { "" } else { "s" }).into()
+                                format!("{count} album{}", if count == 1 { "" } else { "s" }).into()
                             },
                         );
-                        for (i, item) in self.slsk_items.iter().enumerate() {
-                            if !item.cover.is_empty() {
-                                let (url, tx) = (item.cover.clone(), self.tx.clone());
-                                thread::spawn(move || {
-                                    let art = hub::fetch_image_bytes(&url)
-                                        .and_then(|bytes| decode(&bytes, 144));
-                                    let _ = tx.send(Event::SlskCover(generation, i, art));
-                                });
-                            }
-                        }
+                        let tx = self.tx.clone();
+                        hub::load_covers(&self.slsk_items, move |i, bytes| {
+                            let _ = tx.send(Event::SlskCover(generation, i, decode(&bytes, 144)));
+                        });
                     }
                     Err(err) => ui.set_slsk_status(err.to_string().into()),
                 }
@@ -2046,7 +2027,6 @@ impl App {
                         ui.set_screen(0);
                     }
                     self.publish_albums(ui);
-                    ui.set_toast("Album deleted from Plex".into());
                 }
                 Err(err) => ui.set_toast(format!("Delete failed: {err}").into()),
             },
@@ -2109,7 +2089,6 @@ impl App {
                         self.store_art(ui, album_key, art);
                     }
                     ui.set_cover_picker_open(false);
-                    ui.set_toast("Updated cover on Plex!".into());
                 }
                 Err(err) => ui.set_cover_picker_status(format!("Failed: {err}").into()),
             }
@@ -2311,7 +2290,6 @@ impl App {
         } else if self.last_moved.elapsed() > Duration::from_secs(12) && self.resumes < 3 {
             self.last_moved = Instant::now();
             self.resumes += 1;
-            ui.set_toast("Reconnecting…".into());
             self.restart_output(true);
             return;
         }
@@ -2481,7 +2459,6 @@ fn main() -> Result<()> {
         albums: Vec::new(),
         rows: Vec::new(),
         query: String::new(),
-        song_hits: Vec::new(),
         tracks: HashMap::new(),
         open_album: String::new(),
         art: HashMap::new(),
@@ -2549,6 +2526,7 @@ fn main() -> Result<()> {
         slsk_poll_gen: 0,
         slsk_asked: HashMap::new(),
         slsk_active: 0,
+        slsk_looking: false,
         slsk_ended: None,
         slsk_dl_ids: Vec::new(),
         slsk_covers: HashMap::new(),
@@ -2604,16 +2582,6 @@ fn main() -> Result<()> {
             app.restored = Some(track);
             // Lyrics are ready on the player before you press play.
             app.fetch_lyrics(&ui);
-        }
-        // Sonic crashed last time: say so (the details are in crash.log).
-        if let Some(log) = cache_path("crash.log") {
-            let size = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-            let seen = log.with_extension("seen");
-            let reported: u64 = std::fs::read_to_string(&seen).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-            if size > reported {
-                ui.set_toast("Sonic closed unexpectedly last time. Sorry!".into());
-                let _ = std::fs::write(&seen, size.to_string());
-            }
         }
     }
 
@@ -2825,12 +2793,6 @@ fn main() -> Result<()> {
             let _ = tx.send(Event::PlayNext(result.map(pick)));
         });
     });
-    on!(on_play_song_hit, |app, ui, index| {
-        let Some((album, track)) = app.song_hits.get(index.max(0) as usize).cloned() else { return };
-        let tracks = app.tracks.get(&album).cloned().unwrap_or_default();
-        app.shuffled = false;
-        app.play_from(&ui, tracks, track);
-    });
     on!(on_clear_queue, |app, ui| {
         let keep = app.current + 1;
         app.queue.truncate(keep);
@@ -2877,7 +2839,6 @@ fn main() -> Result<()> {
         app.settings.jam_server = server;
         app.save_settings();
         app.publish_settings(&ui);
-        ui.set_toast("Saved".into());
         if server_changed {
             app.end_jam(&ui);
             app.start_jam();
@@ -2897,7 +2858,6 @@ fn main() -> Result<()> {
         app.settings.jam_avatar = avatar;
         app.save_settings();
         app.publish_settings(&ui);
-        ui.set_toast("Jam picture set".into());
         if let Some(jam) = &app.jam {
             jam.set_me(jam_name(&app.settings.jam_name), app.settings.jam_avatar.clone());
         }
@@ -2906,7 +2866,7 @@ fn main() -> Result<()> {
         let Some(key) = app.queue.get(app.current).map(|track| track.parent_rating_key.clone()) else { return };
         app.open_album(&ui, &key);
     });
-    on!(on_slsk_search, |app, ui, query, kind| {
+    on!(on_slsk_search, |app, ui, query| {
         let query = query.trim().to_owned();
         if query.is_empty() {
             return;
@@ -2922,18 +2882,12 @@ fn main() -> Result<()> {
         }
         app.slsk_gen += 1;
         let generation = app.slsk_gen;
-        let kind_str = match kind {
-            1 => "album",
-            2 => "track",
-            _ => "all",
-        };
-        ui.set_slsk_kind(kind);
         ui.set_slsk_searching(true);
         ui.set_slsk_status("Searching Soulseek…".into());
         let token = plex.account_token();
         let tx = app.tx.clone();
         thread::spawn(move || {
-            let result = hub::search(&candidates, &token, &query, kind_str);
+            let result = hub::search(&candidates, &token, &query);
             let _ = tx.send(Event::SlskSearch(generation, result));
         });
     });
@@ -3160,6 +3114,7 @@ fn main() -> Result<()> {
                 (true, true) => 2,
                 (true, false) => 4,
                 (false, true) => 8,
+                (false, false) if app.slsk_looking => 60,
                 (false, false) if app.slsk_ended.is_none() => 30,
                 _ => u64::MAX,
             };

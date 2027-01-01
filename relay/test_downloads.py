@@ -86,14 +86,19 @@ class Fake(BaseHTTPRequestHandler):
         self.send({})
 
 
+def files_of(person):
+    return [{"filename": f, "size": 1000} for f in files(person)]
+
+
 fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=fake.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{fake.server_port}"
-os.environ.update(SLSKD_URL=base, PLEX_URL=base, JAM_TEST="1", HUB_TICK="0.02", HUB_WAIT_LIMIT="0.3",
+os.environ.update(SLSKD_URL=base, PLEX_URL=base, JAM_TEST="1", HUB_CARE="0", HUB_TICK="0.02", HUB_WAIT_LIMIT="0.3", HUB_LOOK_WAITS="0.1,0.5",
                   HUB_JOBS=os.path.join(tempfile.mkdtemp(), "jobs.json"))
 import relay  # noqa: E402
 
 relay._itunes_search = lambda *args, **kwargs: []
+relay._get_json = lambda *args, **kwargs: None  # no internet
 server = relay.Server(("127.0.0.1", 0), relay.Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -117,6 +122,8 @@ class Downloads(unittest.TestCase):
             store.clear()
         relay._bad_peers_cache = (0.0, set())
         with relay.jobs_lock:
+            for job in relay.jobs:
+                job["state"] = "ended"  # its thread stops
             relay.jobs.clear()
 
     def get(self, people):
@@ -172,10 +179,48 @@ class Downloads(unittest.TestCase):
         self.wait("done")
         self.assertEqual(len(asked), 6)
 
-    def test_failure_then_retry(self):
+    def test_keeps_looking_until_someone_has_it(self):
         self.get({"ann": "refuses"})
-        row = self.wait("failed")
+        for _ in range(100):
+            row = self.wait("waiting")
+            if "still looking" in row["detail"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(row["detail"], "Nobody can send it yet · still looking")
         self.assertEqual(scans, [])
+        behaviour["zed"], shares["zed"] = "good", files("zed")
+        self.wait("done")
+        self.assertEqual({f for p, f in asked if p == "zed"}, set(files("zed")))
+
+    def test_missing_songs_come_later(self):
+        shares["ann"] = files("ann")
+        behaviour["bob"] = "refuses"
+        # Bob refuses the third song, which Ann doesn't have at all.
+        self.get({"ann": "good"})
+        self.wait("done")
+        with relay.jobs_lock:
+            job = relay.jobs[0]
+            job["songs"][2].update(state="failed", username="bob", filename=files("bob")[2], bytes=0)
+            job.update(state="partial", ended=time.time(), sources=[{"username": "bob", "files": files_of("bob")}])
+        del shares["ann"]
+        scans.clear()
+        relay._save_jobs()
+        relay.load_jobs()
+        row = self.wait("partial")
+        self.assertEqual((row["detail"], row["looking"]), ("2 of 3 songs · still looking for the rest", True))
+        call("/slsk/job", {"action": "clear"})  # stays: it isn't finished
+        behaviour["zed"], shares["zed"] = "good", files("zed") + ["zed\\Other Band\\First Light\\03 - Song Gamma.mp3"]
+        self.assertEqual(self.wait("done")["done"], 3)
+        self.assertEqual([f for p, f in asked if p == "zed"], [files("zed")[2]])
+        self.assertEqual(len(scans), 1)
+
+    def test_gives_up_in_the_end_then_retry(self):
+        before, relay.LOOK_FOR = relay.LOOK_FOR, 0.6
+        try:
+            self.get({"ann": "refuses"})
+            row = self.wait("failed")
+        finally:
+            relay.LOOK_FOR = before
         behaviour["ann"] = "good"
         call("/slsk/job", {"id": row["id"], "action": "retry"})
         self.wait("done")
@@ -232,6 +277,68 @@ class Downloads(unittest.TestCase):
         for _ in range(3):
             call("/slsk/search?q=example+band+first+light&kind=album")
         self.assertEqual(hits["search"] - before, 1)
+
+    def knows(self, *titles):
+        """The music database knows the album with these songs."""
+        album = {"id": "1", "title": "First Light", "artist": "Example Band", "cover": "https://x/art.jpg", "songs": [
+            {"title": t, "track": n, "disc": 1, "length": 200} for n, t in enumerate(titles, 1)]}
+        old = relay._find_album
+        relay._find_album = lambda *args: {**album, "exact": True}
+        self.addCleanup(setattr, relay, "_find_album", old)
+
+    def test_missing_songs_are_known_and_found(self):
+        self.knows("Song Alpha", "Song Beta", "Song Gamma", "Don't Go", "桜のダンス")
+        self.get({"ann": "good"})
+        row = self.wait("partial")
+        self.assertEqual((row["done"], row["total"], row["looking"]), (3, 5, True))
+        shares["bob"] = ["bob\\Example Band - First Light\\Example Band - First Light - 04 - Dont Go.mp3",
+                         "bob\\Example Band - First Light\\05 桜のダンス.mp3", "bob\\Example Band - First Light\\05 透明少女.mp3"]
+        row = self.wait("done")
+        self.assertEqual((row["done"], row["total"]), (5, 5))
+        self.assertEqual(sum(who == "bob" for who, _ in asked), 2)
+        about = relay.album_for("bob", shares["bob"][1])
+        self.assertEqual((about["track"], about["title"], len(about["have"])), (5, "First Light", 4))
+
+    def test_complete_album_stays_as_it_is(self):
+        self.knows("Song Alpha", "Song Beta", "Song Gamma (Remastered)")
+        self.get({"ann": "good"})
+        self.assertEqual(self.wait("done")["total"], 3)
+
+
+class Care(unittest.TestCase):
+    def test_split_albums_become_one(self):
+        album = lambda key, title, count, artist="9": {"ratingKey": key, "title": title, "leafCount": count, "parentRatingKey": artist}
+        folders = {"1": "/m/a", "2": "/m/a", "3": "/m/other", "4": "/m/a", "5": "/m/b"}
+        puts = []
+
+        def plex(token, path, method="GET", **_):
+            if method == "PUT":
+                return puts.append(path)
+            if path.endswith("/children"):
+                key = path.split("/")[3]
+                return {"Metadata": [{"Media": [{"Part": [{"file": folders[key] + "/1.mp3"}]}]}]}
+            if path == "/library/sections":
+                return {"Directory": [{"key": "4", "type": "artist"}]}
+            return {"Metadata": [album("1", "Sex", 2), album("2", "Sex", 9), album("3", "Sex", 9), album("4", "SEX", 1),
+                                 album("5", "Other", 1)]}
+
+        old, relay._plex = relay._plex, plex
+        self.addCleanup(setattr, relay, "_plex", old)
+        self.assertEqual(relay._merge_split_albums("t"), 1)
+        self.assertEqual(puts, ["/library/metadata/2/merge?ids=1,4"])
+
+    def test_names_in_files(self):
+        for name, title in (("03 - Song.mp3", "Song"), ("Band - Album - 03 - Song.mp3", "Song"), ("0103 - Song.flac", "Song"),
+                            ("Band_Album_03_Song.mp3", "Song"), ("1-03 Song.mp3", "Song"), ("1979.mp3", "1979"),
+                            ("Song - Live.mp3", "Song - Live")):
+            self.assertEqual(relay._clean_title(name), title, name)
+
+    def test_picture_sizes(self):
+        png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (640).to_bytes(4, "big") + (480).to_bytes(4, "big")
+        jpg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08" + (500).to_bytes(2, "big") + (700).to_bytes(2, "big") + b"\0" * 9
+        self.assertEqual(relay._picture_size(png), (640, 480))
+        self.assertEqual(relay._picture_size(jpg), (700, 500))
+        self.assertEqual(relay._picture_size(b"nothing"), (0, 0))
 
 
 if __name__ == "__main__":
