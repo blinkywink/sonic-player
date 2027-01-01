@@ -2069,33 +2069,20 @@ export component Sonic inherits Window {
                         ListView {
                             vertical-stretch: 1;
                             for item in root.slsk-results: Rectangle {
-                                height: 74px;
+                                height: 112px;
                                 Rectangle {
-                                    height: 68px; border-radius: 14px;
+                                    height: 104px; border-radius: 14px;
                                     background: Palette.glass; border-width: 1px; border-color: Palette.hairline;
                                     HorizontalLayout {
                                         padding: 10px; spacing: 12px;
                                         Rectangle {
-                                            width: 48px; height: 48px; border-radius: 8px; clip: true; background: Palette.background;
+                                            width: 84px; height: 84px; border-radius: 10px; clip: true; background: Palette.background;
                                             Artwork { width: parent.width; height: parent.height; source: item.cover; }
                                         }
                                         VerticalLayout {
                                             horizontal-stretch: 1; alignment: center; spacing: 2px;
-                                            HorizontalLayout {
-                                                spacing: 8px; height: 18px;
-                                                Label { text: item.title; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
-                                                Rectangle {
-                                                    width: q-lbl.preferred-width + 12px; height: 18px; border-radius: 9px;
-                                                    background: item.quality == "MP3 320" ? #1f6f4a : Palette.selected;
-                                                    q-lbl := Text {
-                                                        x: 6px; width: parent.width - 12px; height: parent.height;
-                                                        text: item.quality; font-size: 10px; font-weight: 600; color: #ffffff;
-                                                        vertical-alignment: center; horizontal-alignment: center;
-                                                    }
-                                                }
-                                            }
-                                            Label { text: item.subtitle; font-size: 12px; color: Palette.muted; height: 15px; }
-                                            Label { text: item.meta; font-size: 11px; color: Palette.muted; opacity: 0.85; height: 14px; }
+                                            Label { text: item.title; font-size: 15px; font-weight: 600; height: 20px; }
+                                            Label { text: item.subtitle; font-size: 13px; color: Palette.muted; height: 17px; }
                                         }
                                         VerticalLayout {
                                             alignment: center; width: 92px;

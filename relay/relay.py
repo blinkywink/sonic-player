@@ -248,14 +248,14 @@ def slskd_ping():
 
 # ---- Cover art lookup (iTunes Search API, free, no key) ----
 
-def _itunes_search(term, entity="album", limit=12):
+def _itunes_search(term, entity="album", limit=20):
     params = urllib.parse.urlencode({"term": term, "media": "music", "entity": entity, "limit": str(limit)})
     req = urllib.request.Request(
         f"https://itunes.apple.com/search?{params}",
         headers={"User-Agent": "SonicPlayer/1.0", "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=7) as resp:
             return json.load(resp).get("results", [])
     except Exception:
         return []
@@ -277,7 +277,7 @@ def search_covers(query, artist="", album=""):
     term = " ".join(p for p in [artist.strip(), album.strip()] if p) or query.strip()
     if not term:
         return []
-    results = _itunes_search(term, entity="album", limit=12)
+    results = _itunes_search(term, entity="album", limit=15)
     covers = []
     seen = set()
     for item in results:
@@ -292,32 +292,99 @@ def search_covers(query, artist="", album=""):
             "title": str(item.get("collectionName") or item.get("trackName") or ""),
             "artist": str(item.get("artistName") or ""),
             "year": str(item.get("releaseDate") or "")[:4],
+            "track_count": int(item.get("trackCount") or 0),
             "size": 1200,
         })
     return covers
 
 
 def _norm(text):
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    text = (text or "").replace("\u2010", "-").replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", "-")
+    text = text.replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _norm_words(text):
+    return {w for w in _norm(text).split() if len(w) > 1 or w.isdigit()}
+
+
+def _strip_album_noise(text):
+    text = (text or "").replace("\u2010", "-").replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", "-")
+    # Drop bracketed format/year/edition tags.
+    text = re.sub(r"\s*[\[(][^)\]]*(flac|mp3|320|256|192|v0|v2|24.?bit|16.?bit|44\.?1|96khz|web|cd|vinyl|lp|ep|lossless|hi.?res|digital|media|remaster|explicit|clean|deluxe|edition)[^)\]]*[\])]", " ", text, flags=re.I)
+    # Drop leading date/year prefix like "1999 - " or "2006-10-24 - ".
+    text = re.sub(r"^\s*[\[(]?\d{4}(?:[-.]\d{2}){0,2}[\])]?\s*[-._\s]\s*", "", text)
+    # Drop trailing bare year in parens.
+    text = re.sub(r"\s*\(\d{4}\)\s*$", "", text)
+    return re.sub(r"\s{2,}", " ", text).strip(" -._")
+
+
+_GENERIC_DIRS = {
+    "music", "shared", "uploads", "upload", "completed", "complete", "downloads",
+    "download", "albums", "album", "flac", "mp3", "lossless", "audio", "library",
+    "soulseek", "slsk", "misc", "unsorted", "incoming", "rips", "cd", "web", "vinyl",
+    "discography", "studio", "studio albums", "digital media", "failed imports",
+    "failed_imports", "sorted", "collection", "media", "data", "files", "songs",
+}
 
 
 def _match_cover(art_pool, artist, title):
-    target_artist = _norm(artist)
-    target_title = _norm(title)
-    best_score = 0
+    t_words = _norm_words(title)
+    a_words = _norm_words(artist)
+    best_score = 0.0
     best_url = ""
     for item in art_pool:
-        ia = _norm(item["artist"])
-        it = _norm(item["title"])
-        score = 0
-        if target_title and (target_title in it or it in target_title):
-            score += 3
-        if target_artist and (target_artist in ia or ia in target_artist):
-            score += 2
+        it_words = _norm_words(item["title"])
+        ia_words = _norm_words(item["artist"])
+        if not t_words or not it_words:
+            continue
+        # The title has to match: another album by the same artist is the wrong picture.
+        overlap = len(t_words & it_words) / max(len(t_words), len(it_words))
+        if overlap < 0.5:
+            continue
+        score = 4.0 * overlap
+        if a_words and ia_words:
+            a_overlap = len(a_words & ia_words) / min(len(a_words), len(ia_words))
+            if a_overlap < 0.5:
+                continue
+            score += 2.5 * a_overlap
         if score > best_score:
             best_score = score
             best_url = item["preview"] or item["url"]
-    return best_url if best_score >= 2 else (art_pool[0]["preview"] if art_pool and len(art_pool) == 1 else "")
+    return best_url
+
+
+# Cache recently failed/rejected audio peers briefly so we skip them automatically.
+_bad_peers_lock = threading.Lock()
+_bad_peers_cache = (0.0, set())
+
+
+def _bad_peers():
+    global _bad_peers_cache
+    now = time.time()
+    with _bad_peers_lock:
+        if now - _bad_peers_cache[0] < 30.0:
+            return _bad_peers_cache[1]
+    bad = set()
+    try:
+        dls = slskd_request("GET", "/api/v0/transfers/downloads", timeout=5) or []
+        for u in dls:
+            if not isinstance(u, dict):
+                continue
+            uname = str(u.get("username") or "")
+            for d in u.get("directories") or []:
+                for f in (d or {}).get("files") or []:
+                    fname = str((f or {}).get("filename") or "")
+                    if _file_ext(fname) not in AUDIO_EXTS:
+                        continue
+                    st = str((f or {}).get("state") or "").lower()
+                    if any(k in st for k in ("rejected", "timedout", "errored", "aborted")):
+                        bad.add(uname)
+    except Exception:
+        pass
+    with _bad_peers_lock:
+        _bad_peers_cache = (now, bad)
+    return bad
 
 
 # ---- Soulseek quality ranking (320 kbps MP3 preferred, lossless converts to 320) ----
@@ -329,37 +396,46 @@ def _file_ext(filename):
 
 def _file_parts(filename):
     normalized = filename.replace("\\", "/")
+    segs = [s for s in normalized.split("/") if s and not s.startswith("@@")]
+    if not segs:
+        return "", "", "", ""
+    base = segs[-1]
     folder = posixpath.dirname(normalized)
-    base = posixpath.basename(normalized)
-    folder_name = posixpath.basename(folder) if folder else ""
-    parent_name = posixpath.basename(posixpath.dirname(folder)) if folder else ""
+    folder_name = segs[-2] if len(segs) >= 2 else ""
+    if len(segs) >= 3 and re.fullmatch(r"(cd|disc|disk)\s*\d+", _norm(folder_name)):
+        segs = segs[:-2] + segs[-1:]
+        folder_name = segs[-2]
+    # Walk up past generic folders like "Albums", "FLAC", "CD1", "Disc 1".
+    parent_name = ""
+    for cand in reversed(segs[:-2]):
+        low = _norm(cand)
+        if low in _GENERIC_DIRS or re.fullmatch(r"(cd|disc|disk)\s*\d+", low) or re.fullmatch(r"\d{4}", low):
+            continue
+        parent_name = cand
+        break
     return folder, folder_name, parent_name, base
 
 
 def _quality_info(file_obj):
     ext = _file_ext(file_obj.get("filename") or "")
     bit_rate = int(file_obj.get("bitRate") or 0)
-    bit_depth = int(file_obj.get("bitDepth") or 0)
-    sample_rate = int(file_obj.get("sampleRate") or 0)
     is_vbr = bool(file_obj.get("isVariableBitRate"))
     if ext == ".mp3" and bit_rate >= 310 and not is_vbr:
         return 100, "MP3 320"
     if ext in LOSSLESS_EXTS:
         label = ext.lstrip(".").upper()
-        if bit_depth and sample_rate:
-            return 92, f"{label} → 320 MP3"
-        return 90, f"{label} → 320 MP3"
+        return 92, f"{label} → 320 MP3"
     if ext == ".mp3" and bit_rate >= 256:
-        return 70, f"MP3 {bit_rate}"
+        return 68, f"MP3 {bit_rate}"
     if ext in CONVERT_EXTS:
         label = ext.lstrip(".").upper()
         if bit_rate >= 192 or bit_rate == 0:
-            return 80, f"{label} → 320 MP3"
+            return 82, f"{label} → 320 MP3"
         return 35, f"{label} {bit_rate} → 320"
     if ext == ".mp3" and bit_rate >= 192:
-        return 50, f"MP3 {bit_rate}"
+        return 45, f"MP3 {bit_rate}"
     if ext == ".mp3" and bit_rate > 0:
-        return 25, f"MP3 {bit_rate}"
+        return 20, f"MP3 {bit_rate}"
     return 15, ext.lstrip(".").upper() or "Audio"
 
 
@@ -369,86 +445,140 @@ def _clean_title(text):
     return name or text
 
 
+def _album_folder_rank(avg_q, free_slot, queue_len, upload_speed, is_bad, track_count, expected_tracks):
+    # 1. Avoid peers that recently rejected/failed audio downloads.
+    not_bad = 0 if is_bad else 1
+    # 2. Prefer complete album count (neither a tiny fragment nor a giant dump).
+    if expected_tracks > 0:
+        diff = abs(track_count - expected_tracks)
+        complete_tier = 2 if track_count >= max(2, int(expected_tracks * 0.85)) and diff <= 4 else (1 if track_count >= max(2, int(expected_tracks * 0.6)) else 0)
+        count_score = -diff
+    else:
+        complete_tier = 1 if 3 <= track_count <= 30 else 0
+        count_score = min(track_count, 25)
+    # 3. Prefer unlocked free-slot peers with no/tiny queue (won't block or stall).
+    if free_slot and queue_len == 0:
+        slot_tier = 3
+    elif free_slot and queue_len <= 5:
+        slot_tier = 2
+    elif free_slot or queue_len <= 5:
+        slot_tier = 1
+    else:
+        slot_tier = 0
+    # 4. Enforce quality rule: MP3 320 (100) > Lossless->320 (92) > High-bitrate convert->320 (82) > lower.
+    q_tier = 4 if avg_q >= 97 else (3 if avg_q >= 88 else (2 if avg_q >= 78 else (1 if avg_q >= 55 else 0)))
+    # 5. Fast upload speed (capped MB/s bucket so quality/free slot matter more than 400 vs 20 MB/s).
+    speed_bucket = min(int(upload_speed // 500_000), 40)
+    return (not_bad, complete_tier, slot_tier, q_tier, speed_bucket, count_score, -queue_len)
+
+
+def _best_quality_label(items):
+    counts = {}
+    for f, _ in items:
+        score, label = _quality_info(f)
+        counts[(score, label)] = counts.get((score, label), 0) + 1
+    best = max(counts.items(), key=lambda kv: (kv[1], kv[0][0]))[0]
+    return best[1]
+
+
+def _slskd_collect(query):
+    """Run one Soulseek search. slskd returns no responses at all until a search has completed."""
+    search_id = str(uuid.uuid4())
+    path = f"/api/v0/searches/{search_id}"
+    slskd_request("POST", "/api/v0/searches", {
+        "id": search_id,
+        "searchText": query,
+        "searchTimeout": 5000,  # ms without a new answer before it ends by itself
+        "responseLimit": 250,
+        "fileLimit": 20000,
+    }, timeout=10)
+    responses = []
+    try:
+        started = time.time()
+        cancelled = False
+        while time.time() - started < 20:
+            time.sleep(0.5)
+            state = slskd_request("GET", path, timeout=6) or {}
+            if state.get("isComplete"):
+                # The answers are saved a moment after the search is marked complete.
+                responses = slskd_request("GET", f"{path}/responses", timeout=12) or []
+                if responses or not int(state.get("responseCount") or 0):
+                    break
+            elif not cancelled and time.time() - started > 10:
+                cancelled = True
+                slskd_request("PUT", path, None, timeout=4)
+    finally:
+        try:
+            slskd_request("DELETE", path, None, timeout=4)
+        except Exception:
+            pass
+    return responses
+
+
 def slsk_search(query, kind="all"):
     query = query.strip()
     if not query:
         return {"results": [], "covers": []}
 
-    # Look up cover art in parallel while slskd searches.
+    # Look up real albums + high-res cover art in parallel while slskd searches.
     art_pool = []
     def fetch_art():
         nonlocal art_pool
-        items = _itunes_search(query, entity="album", limit=10)
+        items = _itunes_search(query, entity="album", limit=50)
+        seen = set()
         for item in items:
             raw = item.get("artworkUrl100") or item.get("artworkUrl60") or ""
-            if raw:
-                art_pool.append({
-                    "title": str(item.get("collectionName") or ""),
-                    "artist": str(item.get("artistName") or ""),
-                    "preview": _preview_art(raw),
-                    "url": _hi_res_art(raw),
-                    "year": str(item.get("releaseDate") or "")[:4],
-                })
+            title = str(item.get("collectionName") or "").strip()
+            artist = str(item.get("artistName") or "").strip()
+            if not raw or not title:
+                continue
+            key = (_norm(artist), _norm(_strip_album_noise(title)))
+            if key in seen:
+                continue
+            seen.add(key)
+            art_pool.append({
+                "title": title,
+                "clean_title": _strip_album_noise(title),
+                "artist": artist,
+                "preview": _preview_art(raw),
+                "url": _hi_res_art(raw),
+                "year": str(item.get("releaseDate") or "")[:4],
+                "track_count": int(item.get("trackCount") or 0),
+            })
     art_thread = threading.Thread(target=fetch_art, daemon=True)
     art_thread.start()
 
-    search_id = str(uuid.uuid4())
-    slskd_request("POST", "/api/v0/searches", {"id": search_id, "searchText": query}, timeout=10)
-    responses = []
-    deadline = time.time() + 6.5
-    try:
-        while time.time() < deadline:
-            time.sleep(0.8)
-            try:
-                state = slskd_request("GET", f"/api/v0/searches/{search_id}", timeout=6)
-                if isinstance(state, dict) and state.get("isComplete"):
-                    break
-                if isinstance(state, dict) and int(state.get("responseCount") or 0) >= 20:
-                    time.sleep(0.5)
-                    break
-            except Exception:
-                break
-        responses = slskd_request("GET", f"/api/v0/searches/{search_id}/responses", timeout=10) or []
-    finally:
-        # Clean up completed search in the background.
-        def cleanup():
-            try:
-                slskd_request("PUT", f"/api/v0/searches/{search_id}", None, timeout=4)
-            except Exception:
-                pass
-            try:
-                slskd_request("DELETE", f"/api/v0/searches/{search_id}", None, timeout=4)
-            except Exception:
-                pass
-        threading.Thread(target=cleanup, daemon=True).start()
+    bad_peers = _bad_peers()
 
-    art_thread.join(timeout=4)
+    responses = _slskd_collect(query)
 
-    q_norm = _norm(query)
-    q_words = [w for w in q_norm.split() if len(w) > 1]
+    art_thread.join(timeout=5)
 
-    albums = {}  # dedup key -> best album result
-    tracks = {}  # dedup key -> best track result
+    q_words = _norm_words(query)
+    folder_candidates = []  # all unlocked full-album folders across all peers
+    tracks = {}             # track results (for "Songs" tab or fallback)
 
     for peer in responses:
         if not isinstance(peer, dict):
             continue
-        if peer.get("hasFreeUploadSlot") is False and int(peer.get("queueLength") or 0) > 10:
-            pass  # still keep if it's the only option; scored lower below
         username = str(peer.get("username") or "")
         if not username:
             continue
         upload_speed = int(peer.get("uploadSpeed") or 0)
-        free_slot = 1 if peer.get("hasFreeUploadSlot") else 0
+        free_slot = bool(peer.get("hasFreeUploadSlot"))
         queue_len = int(peer.get("queueLength") or 0)
+        is_bad = username in bad_peers
+
+        # Keep ONLY unlocked audio files (never pick locked/share-gated peers).
         peer_files = [
             f for f in (peer.get("files") or [])
-            if isinstance(f, dict) and _file_ext(str(f.get("filename") or "")) in AUDIO_EXTS
+            if isinstance(f, dict)
+            and not f.get("isLocked")
+            and _file_ext(str(f.get("filename") or "")) in AUDIO_EXTS
         ]
         if not peer_files:
             continue
 
-        # Group files by folder for album candidates.
         by_folder = {}
         for f in peer_files:
             fname = str(f.get("filename") or "")
@@ -457,39 +587,47 @@ def slsk_search(query, kind="all"):
 
         if kind in ("all", "album"):
             for folder, (folder_name, parent_name, items) in by_folder.items():
+                if len(items) < 2 or len(items) > 60:
+                    continue
+                # Deduplicate duplicate files inside a folder by base name.
+                seen_base = {}
+                for f, base in items:
+                    bk = _norm(posixpath.splitext(base)[0])
+                    if bk not in seen_base or _quality_info(f)[0] > _quality_info(seen_base[bk][0])[0]:
+                        seen_base[bk] = (f, base)
+                items = list(seen_base.values())
                 if len(items) < 2:
                     continue
+
                 scores = [_quality_info(f)[0] for f, _ in items]
                 avg_q = sum(scores) / len(scores)
-                best_ext_label = _quality_info(items[0][0])[1]
-                # Prefer 320 MP3 and lossless, free upload slot, faster upload speed, more tracks.
-                album_title = re.sub(r"\s*[\[(][^)\]]*(flac|mp3|320|24.?bit|web|cd|vinyl|lossless)[^)\]]*[\])]", "", folder_name, flags=re.I).strip() or folder_name
-                artist = re.sub(r"\s*[\[(][^)\]]*[\])]", "", parent_name).strip()
-                match_text = _norm(f"{artist} {album_title}")
-                hits = sum(1 for w in q_words if w in match_text)
-                rank = (avg_q, free_slot, hits, min(len(items), 30), upload_speed // 100_000, -queue_len)
-                dedup = _norm(album_title)
-                if not dedup:
-                    continue
-                total_size = sum(int(f.get("size") or 0) for f, _ in items)
-                existing = albums.get(dedup)
-                if existing is None or rank > existing["_rank"]:
-                    albums[dedup] = {
-                        "_rank": rank,
-                        "kind": "album",
-                        "title": album_title,
-                        "artist": artist,
-                        "quality": best_ext_label,
-                        "quality_score": round(avg_q),
-                        "username": username,
-                        "track_count": len(items),
-                        "size": total_size,
-                        "cover": _match_cover(art_pool, artist, album_title),
-                        "files": [
-                            {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
-                            for f, _ in sorted(items, key=lambda pair: pair[1].lower())
-                        ],
-                    }
+                album_clean = _strip_album_noise(folder_name) or folder_name
+                artist_clean = _strip_album_noise(parent_name)
+                if _norm(artist_clean) in _GENERIC_DIRS:
+                    artist_clean = ""
+                # Handle folders named "Artist - Album" when parent isn't the artist.
+                if " - " in album_clean and not artist_clean:
+                    left, right = album_clean.split(" - ", 1)
+                    artist_clean, album_clean = left.strip(), right.strip()
+
+                path_norm = _norm(f"{artist_clean} {album_clean} {folder_name} {parent_name}")
+                folder_candidates.append({
+                    "username": username,
+                    "free_slot": free_slot,
+                    "queue_len": queue_len,
+                    "upload_speed": upload_speed,
+                    "is_bad": is_bad,
+                    "items": items,
+                    "avg_q": avg_q,
+                    "quality": _best_quality_label(items),
+                    "album_clean": album_clean,
+                    "artist_clean": artist_clean,
+                    "album_words": _norm_words(album_clean),
+                    "artist_words": _norm_words(artist_clean),
+                    "path_norm": path_norm,
+                    "path_words": _norm_words(path_norm),
+                    "size": sum(int(f.get("size") or 0) for f, _ in items),
+                })
 
         if kind in ("all", "track"):
             for f in peer_files:
@@ -497,45 +635,163 @@ def slsk_search(query, kind="all"):
                 folder, folder_name, parent_name, base = _file_parts(fname)
                 q_score, q_label = _quality_info(f)
                 title = _clean_title(base)
-                artist = re.sub(r"\s*[\[(][^)\]]*[\])]", "", parent_name).strip()
-                album_name = re.sub(r"\s*[\[(][^)\]]*(flac|mp3|320|24.?bit|web|cd|vinyl|lossless)[^)\]]*[\])]", "", folder_name, flags=re.I).strip() or folder_name
-                match_text = _norm(f"{artist} {album_name} {title}")
+                artist_clean = _strip_album_noise(parent_name)
+                if _norm(artist_clean) in _GENERIC_DIRS:
+                    artist_clean = ""
+                album_clean = _strip_album_noise(folder_name) or folder_name
+                match_text = _norm(f"{artist_clean} {album_clean} {title}")
                 hits = sum(1 for w in q_words if w in match_text)
                 if q_words and hits == 0:
                     continue
-                rank = (q_score, free_slot, hits, upload_speed // 100_000, -queue_len)
+                slot_tier = 2 if (free_slot and queue_len == 0) else (1 if free_slot else 0)
+                q_tier = 3 if q_score >= 97 else (2 if q_score >= 88 else (1 if q_score >= 78 else 0))
+                rank = (hits, 0 if is_bad else 1, slot_tier, q_tier, min(upload_speed // 500_000, 40), -queue_len)
                 dedup = _norm(title)
                 if not dedup:
                     continue
                 existing = tracks.get(dedup)
                 if existing is None or rank > existing["_rank"]:
+                    artist_disp = artist_clean
                     tracks[dedup] = {
                         "_rank": rank,
                         "kind": "track",
                         "title": title,
-                        "artist": artist,
-                        "album": album_name,
+                        "artist": artist_disp,
+                        "album": album_clean,
                         "quality": q_label,
                         "quality_score": q_score,
                         "username": username,
                         "track_count": 1,
                         "size": int(f.get("size") or 0),
-                        "cover": _match_cover(art_pool, artist, album_name or title),
+                        "cover": _match_cover(art_pool, artist_clean, album_clean or title),
                         "files": [{"filename": fname, "size": int(f.get("size") or 0)}],
                     }
 
-    # Drop internal sort keys and sort best quality / best match first.
-    def finalize(items, limit):
-        out = sorted(items.values(), key=lambda x: x["_rank"], reverse=True)[:limit]
-        for item in out:
-            item.pop("_rank", None)
-        return out
-
     results = []
     if kind in ("all", "album"):
-        results.extend(finalize(albums, 15))
-    if kind in ("all", "track"):
-        results.extend(finalize(tracks, 25))
+        matched_albums = []
+        used_folder_keys = set()
+
+        # Pass 1: Match real iTunes albums (clean names, guaranteed cover art, full track counts!).
+        for art in art_pool:
+            at_words = _norm_words(art["clean_title"])
+            aa_words = _norm_words(art["artist"])
+            expected = art["track_count"] or 0
+            if not at_words:
+                continue
+            best = None
+            best_rank = None
+            for fc in folder_candidates:
+                # Folder must strongly match the album title words.
+                title_hit = len(at_words & fc["path_words"]) / max(1, len(at_words))
+                if title_hit < 0.7:
+                    continue
+                artist_hit = len(aa_words & fc["path_words"]) / len(aa_words) if aa_words else 1.0
+                if artist_hit < 0.6:
+                    continue
+                # Skip huge compilation/discography dumps relative to real track count.
+                n_tracks = len(fc["items"])
+                if expected >= 4 and (n_tracks < max(2, int(expected * 0.55)) or n_tracks > expected + 12):
+                    continue
+                rank = (
+                    round(title_hit + artist_hit, 2),
+                    *_album_folder_rank(
+                        fc["avg_q"], fc["free_slot"], fc["queue_len"],
+                        fc["upload_speed"], fc["is_bad"], n_tracks, expected,
+                    ),
+                )
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best = fc
+            if best is not None:
+                used_folder_keys.add((_norm(best["artist_clean"]), _norm(best["album_clean"])))
+                yr = f" ({art['year']})" if art["year"] else ""
+                artist_disp = f"{art['artist']}{yr}"
+                # Prioritize iTunes albums that closely match what the user typed.
+                art_match = len(q_words & _norm_words(f"{art['artist']} {art['clean_title']}"))
+                matched_albums.append({
+                    "_sort": (art_match, 1 if best["free_slot"] else 0, best_rank[1], best_rank[2], best_rank[3], best_rank[4]),
+                    "kind": "album",
+                    "title": art["title"],
+                    "artist": artist_disp,
+                    "album": art["title"],
+                    "quality": best["quality"],
+                    "quality_score": round(best["avg_q"]),
+                    "username": best["username"],
+                    "track_count": len(best["items"]),
+                    "size": best["size"],
+                    "cover": art["preview"] or art["url"],
+                    "files": [
+                        {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
+                        for f, _ in sorted(best["items"], key=lambda pair: pair[1].lower())
+                    ],
+                })
+
+        # Pass 2: Also include Soulseek albums not on iTunes (OSTs, demos, bootlegs, etc.).
+        extra_albums = {}
+        for fc in folder_candidates:
+            ek = (_norm(fc["artist_clean"]), _norm(fc["album_clean"]))
+            if ek in used_folder_keys or not fc["album_clean"]:
+                continue
+            # Must genuinely match the search query words.
+            hits = len(q_words & fc["path_words"])
+            min_hits = len(q_words) if len(q_words) <= 2 else max(2, int(len(q_words) * 0.6))
+            if q_words and hits < min_hits:
+                continue
+            rank = (
+                hits,
+                *_album_folder_rank(
+                    fc["avg_q"], fc["free_slot"], fc["queue_len"],
+                    fc["upload_speed"], fc["is_bad"], len(fc["items"]), 0,
+                ),
+            )
+            dedup = _norm(fc["album_clean"])
+            existing = extra_albums.get(dedup)
+            if existing is None or rank > existing["_rank"]:
+                artist_disp = fc["artist_clean"]
+                extra_albums[dedup] = {
+                    "_rank": rank,
+                    "_sort": (hits, 1 if fc["free_slot"] else 0, rank[1], rank[2], rank[3], rank[4]),
+                    "kind": "album",
+                    "title": fc["album_clean"],
+                    "artist": artist_disp,
+                    "album": fc["album_clean"],
+                    "quality": fc["quality"],
+                    "quality_score": round(fc["avg_q"]),
+                    "username": fc["username"],
+                    "track_count": len(fc["items"]),
+                    "size": fc["size"],
+                    "cover": _match_cover(art_pool, fc["artist_clean"], fc["album_clean"]),
+                    "files": [
+                        {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
+                        for f, _ in sorted(fc["items"], key=lambda pair: pair[1].lower())
+                    ],
+                }
+
+        # Real albums first. Extras (bootlegs, soundtracks...) follow only if they add a new
+        # album with its own picture; ones without a picture show only when nothing else matched.
+        matched_albums.sort(key=lambda x: x["_sort"], reverse=True)
+        extras = sorted(extra_albums.values(), key=lambda x: x["_sort"], reverse=True)
+        pictured = [x for x in extras if x["cover"]]
+        seen_titles, seen_covers = set(), set()
+        for item in matched_albums + (pictured if matched_albums or pictured else extras):
+            title_key = (_norm(_strip_album_noise(item["title"])), _norm(re.sub(r"\s*\(\d{4}\)$", "", item["artist"])))
+            if title_key in seen_titles or (item["cover"] and item["cover"] in seen_covers):
+                continue
+            seen_titles.add(title_key)
+            seen_covers.add(item["cover"])
+            item.pop("_sort", None)
+            item.pop("_rank", None)
+            results.append(item)
+            if len(results) >= 30:
+                break
+
+    # Songs only when user chooses "Songs" tab, OR as fallback if zero full albums matched.
+    if kind == "track" or (kind == "all" and not results):
+        song_out = sorted(tracks.values(), key=lambda x: x["_rank"], reverse=True)[:25]
+        for item in song_out:
+            item.pop("_rank", None)
+        results.extend(song_out)
 
     return {"results": results, "covers": art_pool[:8]}
 

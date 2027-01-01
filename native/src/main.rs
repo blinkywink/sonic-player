@@ -2034,7 +2034,7 @@ impl State {
                                     if item.artist.is_empty() {
                                         "Album".into()
                                     } else {
-                                        format!("{} · Album", item.artist)
+                                        item.artist.clone()
                                     }
                                 } else {
                                     [item.artist.as_str(), item.album.as_str()]

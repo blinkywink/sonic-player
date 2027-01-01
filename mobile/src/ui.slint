@@ -921,16 +921,15 @@ export component MobileApp inherits Window {
                     font-size: 12px; color: Theme.muted; wrap: word-wrap;
                 }
                 for item in root.slsk-results: Rectangle {
-                    height: 68px; border-radius: 14px;
+                    height: 96px; border-radius: 14px;
                     background: Theme.surface; border-width: 1px; border-color: Theme.hairline;
                     HorizontalLayout {
                         padding: 10px; spacing: 10px;
-                        Cover { width: 48px; height: 48px; art: item.cover; radius: 8px; }
+                        Cover { width: 76px; height: 76px; art: item.cover; radius: 10px; }
                         VerticalLayout {
-                            horizontal-stretch: 1; alignment: center; spacing: 2px;
-                            Label { text: item.title; font-size: 14px; font-weight: 700; height: 18px; }
+                            horizontal-stretch: 1; alignment: center; spacing: 3px;
+                            Label { text: item.title; font-size: 15px; font-weight: 700; height: 20px; }
                             Label { text: item.subtitle; font-size: 12px; color: Theme.muted; height: 15px; }
-                            Label { text: item.quality + " · " + item.meta; font-size: 11px; color: Theme.accent-text; height: 14px; }
                         }
                         VerticalLayout {
                             alignment: center; width: 62px;

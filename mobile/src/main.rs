@@ -1744,7 +1744,7 @@ impl App {
                             .enumerate()
                             .map(|(i, item)| {
                                 let subtitle = if item.kind == "album" {
-                                    format!("{} · Album", item.artist)
+                                    item.artist.clone()
                                 } else {
                                     [item.artist.as_str(), item.album.as_str()]
                                         .into_iter()
