@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "sonicplayer"
-version = "0.5.23"
+version = "0.5.24"
 dependencies = [
  "anyhow",
  "cpal",

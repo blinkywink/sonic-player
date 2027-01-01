@@ -14,8 +14,10 @@ Standard library only. All endpoints (except /jam/ping) need X-Plex-Token:
 
   GET  /hub/ping                              -> {"ok": true, "slskd": bool}
   GET  /slsk/search?q=...&kind=all|album|track -> search Soulseek + covers
-  POST /slsk/download {username, files}       -> queue files on slskd
-  GET  /slsk/downloads                        -> active/recent slskd downloads
+  POST /slsk/download {username, files, title, artist, cover, kind}
+                                              -> download an album or song in the background
+  GET  /slsk/downloads                        -> this account's downloads, one row per album/song
+  POST /slsk/job {id, action}                 -> cancel, retry or clear a download ("" = all finished)
   GET  /covers/search?q=...&artist=...&album=... -> high-res cover art candidates
 
 Every jam reply carries "epoch", which changes when the relay restarts.
@@ -25,6 +27,8 @@ import json
 import os
 import posixpath
 import re
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -66,6 +70,14 @@ CONVERT_EXTS = {".opus", ".ogg", ".oga", ".m4a", ".aac", ".wma"}
 lock = threading.Condition()
 rooms = {}  # account id -> {"version", "state", "members"}
 tokens = {}  # token -> (account id, checked at)
+
+# Plex runs on the same machine; it's asked to look for new files when a download ends.
+PLEX_URLS = [
+    u.strip().rstrip("/")
+    for u in os.environ.get("PLEX_URL", "http://host.docker.internal:32400,http://127.0.0.1:32400").split(",")
+    if u.strip()
+]
+JOBS_FILE = os.environ.get("HUB_JOBS", os.path.join(tempfile.gettempdir(), "sonic-downloads.json"))
 
 slskd_lock = threading.Lock()
 slskd_base = None
@@ -542,7 +554,9 @@ def _pick_songs(songs, candidates, q_words, limit=25):
         if not found:
             continue
         used.add(key)
-        best = max(found, key=lambda c: c["_rank"])
+        found.sort(key=lambda c: c["_rank"], reverse=True)
+        best = found[0]
+        _remember(best["username"], best["files"], found)
         out.append({**best, "title": song["title"], "artist": song["artist"],
                     "album": song["album"], "cover": song["cover"],
                     "_shared": len({c["username"] for c in found})})
@@ -568,7 +582,62 @@ def _pick_songs(songs, candidates, q_words, limit=25):
     return out[:limit]
 
 
+# Everyone else who shares a search result, so a download can move on when somebody refuses,
+# goes offline or never starts sending.
+_others_lock = threading.Lock()
+_others = {}  # (username, first file) -> (time, [{"username", "files"}, ...])
+MAX_OTHERS = 5
+
+
+def _source_key(username, files):
+    return username, min((str(f.get("filename") or "") for f in files), default="")
+
+
+def _remember(username, files, candidates):
+    """Keeps the best few other people (one entry each) for a result. Candidates are best first."""
+    others, people = [], {username}
+    for c in candidates:
+        if c["username"] not in people:
+            people.add(c["username"])
+            others.append({"username": c["username"], "files": c["files"]})
+            if len(others) >= MAX_OTHERS:
+                break
+    with _others_lock:
+        if len(_others) > 2000:
+            for key in sorted(_others, key=lambda k: _others[k][0])[:1000]:
+                del _others[key]
+        _others[_source_key(username, files)] = (time.time(), others)
+
+
+def _folder_files(folder):
+    return [
+        {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
+        for f, _ in sorted(folder["items"], key=lambda pair: pair[1].lower())
+    ]
+
+
+_searches_lock = threading.Lock()
+_searches = {}  # (query, kind) -> (time, reply)
+
+
 def slsk_search(query, kind="all"):
+    """Searches, or repeats the answer of the same search from the last few minutes."""
+    key = (_norm(query) or query.strip().lower(), kind)
+    with _searches_lock:
+        for old in [k for k, (at, _) in _searches.items() if time.time() - at > 300]:
+            del _searches[old]
+        if key in _searches:
+            return _searches[key][1]
+    reply = _slsk_search(query, kind)
+    if reply["results"]:
+        with _searches_lock:
+            while len(_searches) >= 30:
+                del _searches[min(_searches, key=lambda k: _searches[k][0])]
+            _searches[key] = (time.time(), reply)
+    return reply
+
+
+def _slsk_search(query, kind="all"):
     query = query.strip()
     if not query:
         return {"results": [], "covers": []}
@@ -762,6 +831,7 @@ def slsk_search(query, kind="all"):
                 continue
             best = None
             best_rank = None
+            fitting = []
             for fc in folder_candidates:
                 # Folder must strongly match the album title words.
                 title_hit = len(at_words & fc["path_words"]) / max(1, len(at_words))
@@ -781,10 +851,16 @@ def slsk_search(query, kind="all"):
                         fc["upload_speed"], fc["is_bad"], n_tracks, expected,
                     ),
                 )
+                fitting.append((rank, fc))
                 if best_rank is None or rank > best_rank:
                     best_rank = rank
                     best = fc
             if best is not None:
+                fitting.sort(key=lambda pair: pair[0], reverse=True)
+                best_files = _folder_files(best)
+                _remember(best["username"], best_files, [
+                    {"username": fc["username"], "files": _folder_files(fc)} for _, fc in fitting[:12]
+                ])
                 used_folder_keys.add((_norm(best["artist_clean"]), _norm(best["album_clean"])))
                 yr = f" ({art['year']})" if art["year"] else ""
                 artist_disp = f"{art['artist']}{yr}"
@@ -802,14 +878,12 @@ def slsk_search(query, kind="all"):
                     "track_count": len(best["items"]),
                     "size": best["size"],
                     "cover": art["preview"] or art["url"],
-                    "files": [
-                        {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
-                        for f, _ in sorted(best["items"], key=lambda pair: pair[1].lower())
-                    ],
+                    "files": best_files,
                 })
 
         # Pass 2: Also include Soulseek albums not on iTunes (OSTs, demos, bootlegs, etc.).
         extra_albums = {}
+        same_album = {}
         for fc in folder_candidates:
             ek = (_norm(fc["artist_clean"]), _norm(fc["album_clean"]))
             if ek in used_folder_keys or not fc["album_clean"]:
@@ -827,6 +901,7 @@ def slsk_search(query, kind="all"):
                 ),
             )
             dedup = _norm(fc["album_clean"])
+            same_album.setdefault(dedup, []).append((rank, fc))
             existing = extra_albums.get(dedup)
             if existing is None or rank > existing["_rank"]:
                 artist_disp = fc["artist_clean"]
@@ -843,11 +918,15 @@ def slsk_search(query, kind="all"):
                     "track_count": len(fc["items"]),
                     "size": fc["size"],
                     "cover": _match_cover(art_pool, fc["artist_clean"], fc["album_clean"]),
-                    "files": [
-                        {"filename": str(f.get("filename")), "size": int(f.get("size") or 0)}
-                        for f, _ in sorted(fc["items"], key=lambda pair: pair[1].lower())
-                    ],
+                    "files": _folder_files(fc),
                 }
+        for dedup, item in extra_albums.items():
+            # Only the same album by the same artist may stand in for it.
+            people = sorted(same_album[dedup], key=lambda pair: pair[0], reverse=True)
+            _remember(item["username"], item["files"], [
+                {"username": fc["username"], "files": _folder_files(fc)}
+                for _, fc in people[:12] if item["artist"] and _norm(fc["artist_clean"]) == _norm(item["artist"])
+            ])
 
         # Real albums first. Extras (bootlegs, soundtracks...) follow only if they add a new
         # album with its own picture; ones without a picture show only when nothing else matched.
@@ -879,65 +958,407 @@ def slsk_search(query, kind="all"):
     return {"results": results, "covers": art_pool[:8]}
 
 
-def slsk_download(username, files):
-    username = str(username or "").strip()
-    if not username or not isinstance(files, list) or not files:
-        raise ValueError("Missing username or files")
-    payload = []
-    for f in files[:100]:
+# ---- Downloads: one job per album or song ----
+#
+# A job asks one person for its songs, watches slskd, and when a song fails or nothing moves
+# for a while it asks the next person who shares the same album for what's still missing.
+
+jobs_lock = threading.RLock()
+jobs = []  # newest first
+job_tokens = {}  # job id -> Plex token, in memory only, for asking Plex to look for new files
+
+TICK = float(os.environ.get("HUB_TICK", "2"))
+WAIT_LIMIT = float(os.environ.get("HUB_WAIT_LIMIT", "120"))  # seconds without movement before trying someone else
+KEEP_FINISHED = 24 * 3600
+ACTIVE = ("active", "adding")
+
+
+def _save_jobs():
+    with jobs_lock:
+        data = json.dumps(jobs)
+    try:
+        with open(JOBS_FILE + ".new", "w", encoding="utf-8") as out:
+            out.write(data)
+        os.replace(JOBS_FILE + ".new", JOBS_FILE)
+    except OSError as err:
+        print(f"Couldn't save the download list: {err}", flush=True)
+
+
+def load_jobs():
+    """Picks up unfinished downloads after a restart."""
+    try:
+        with open(JOBS_FILE, encoding="utf-8") as saved:
+            loaded = json.load(saved)
+    except (OSError, ValueError):
+        return
+    with jobs_lock:
+        jobs[:] = [j for j in loaded if isinstance(j, dict) and j.get("id")]
+        unfinished = [j for j in jobs if j["state"] in ACTIVE]
+    for job in unfinished:
+        threading.Thread(target=run_job, args=(job,), daemon=True).start()
+
+
+def _song_id(filename, artist):
+    base = posixpath.basename(filename.replace("\\", "/"))
+    return " ".join(sorted(_song_words(_clean_title(base), set(_norm(artist).split()))))
+
+
+def _clean_files(files):
+    out = []
+    for f in files[:100] if isinstance(files, list) else []:
         if isinstance(f, dict) and f.get("filename"):
-            payload.append({
-                "filename": str(f["filename"]),
-                "size": int(f.get("size") or 0),
-            })
-    if not payload:
-        raise ValueError("No valid files to download")
-    encoded_user = urllib.parse.quote(username, safe="")
-    slskd_request("POST", f"/api/v0/transfers/downloads/{encoded_user}", payload, timeout=15)
-    return {"ok": True, "queued": len(payload)}
+            out.append({"filename": str(f["filename"]), "size": int(f.get("size") or 0)})
+    return out
 
 
-def slsk_downloads():
-    data = slskd_request("GET", "/api/v0/transfers/downloads", timeout=8) or []
-    items = []
-    for user_entry in data:
-        if not isinstance(user_entry, dict):
-            continue
-        username = str(user_entry.get("username") or "")
-        for directory in user_entry.get("directories") or []:
-            if not isinstance(directory, dict):
+def slsk_download(account, token, body):
+    username = str(body.get("username") or "").strip()
+    files = _clean_files(body.get("files"))
+    if not username or not files:
+        raise ValueError("Missing username or files")
+    artist = re.sub(r"\s*\(\d{4}\)$", "", str(body.get("artist") or ""))[:200]
+    _, folder_name, _, base = _file_parts(files[0]["filename"])
+    kind = "track" if len(files) == 1 else "album"
+    title = str(body.get("title") or "")[:200] or (
+        _clean_title(base) if kind == "track" else _strip_album_noise(folder_name) or folder_name)
+    with _others_lock:
+        others = _others.get(_source_key(username, files), (0, []))[1]
+    with jobs_lock:
+        for job in jobs:
+            first = job["sources"][0]
+            if (job["account"] == account and job["state"] in ACTIVE
+                    and _source_key(first["username"], first["files"]) == _source_key(username, files)):
+                return {"ok": True, "queued": len(files), "id": job["id"]}
+        job = {
+            "id": uuid.uuid4().hex,
+            "account": account,
+            "kind": kind,
+            "title": title,
+            "artist": artist,
+            "cover": str(body.get("cover") or "")[:500],
+            "created": time.time(),
+            "ended": 0,
+            "state": "active",
+            "sources": [{"username": username, "files": files}] + others,
+            "songs": [
+                {"name": _song_id(f["filename"], artist), "source": 0, "username": username,
+                 "filename": f["filename"], "size": f["size"], "state": "new", "bytes": 0,
+                 "speed": 0, "tries": 0, "old": []}
+                for f in files
+            ],
+        }
+        jobs.insert(0, job)
+        del jobs[200:]
+        job_tokens[job["id"]] = token
+    _save_jobs()
+    threading.Thread(target=run_job, args=(job,), daemon=True).start()
+    return {"ok": True, "queued": len(files), "id": job["id"]}
+
+
+_transfers_lock = threading.Lock()
+_transfers = (0.0, [])
+
+
+def _all_transfers(fresh=False):
+    """slskd's downloads as one list, shared for a moment between jobs and apps."""
+    global _transfers
+    with _transfers_lock:
+        if not fresh and time.time() - _transfers[0] < min(1.5, TICK):
+            return _transfers[1]
+        out = []
+        for user in slskd_request("GET", "/api/v0/transfers/downloads", timeout=8) or []:
+            for directory in (user or {}).get("directories") or []:
+                for f in (directory or {}).get("files") or []:
+                    if isinstance(f, dict):
+                        out.append({**f, "username": str(user.get("username") or "")})
+        _transfers = (time.time(), out)
+        return out
+
+
+def _ask(username, songs):
+    """Queues songs with one person. False when they can't be reached."""
+    wanted = {s["filename"] for s in songs}
+    try:
+        old = {}
+        for t in _all_transfers(fresh=True):
+            if t["username"] == username and t.get("filename") in wanted:
+                old.setdefault(t["filename"], []).append(t.get("id"))
+        slskd_request(
+            "POST", f"/api/v0/transfers/downloads/{urllib.parse.quote(username, safe='')}",
+            [{"filename": s["filename"], "size": s["size"]} for s in songs], timeout=30)
+    except Exception as err:
+        print(f"Download request failed: {err}", flush=True)
+        return False
+    with jobs_lock:
+        for s in songs:
+            s["old"] = old.get(s["filename"], [])
+    return True
+
+
+def _stop_transfers(pairs):
+    """Cancels unfinished slskd downloads, given as (username, id)."""
+    for username, transfer in pairs:
+        try:
+            slskd_request(
+                "DELETE", f"/api/v0/transfers/downloads/{urllib.parse.quote(username, safe='')}/{transfer}", timeout=6)
+        except Exception:
+            pass
+
+
+def _next_source(job, song):
+    """Moves a song to the next person who has it. False when there's nobody left."""
+    for index in range(song["source"] + 1, len(job["sources"])):
+        source = job["sources"][index]
+        for f in source["files"]:
+            if job["kind"] == "track" or (
+                    song["name"] and _song_id(f["filename"], job["artist"]) == song["name"]):
+                song.update(source=index, username=source["username"], filename=f["filename"],
+                            size=f["size"], state="new", bytes=0, speed=0, tries=0, old=[])
+                return True
+    return False
+
+
+def _step(job, moved):
+    """One look at a job. `moved` is when each person last sent something."""
+    with jobs_lock:
+        asking = {}
+        for song in job["songs"]:
+            if song["state"] == "new":
+                asking.setdefault(song["username"], []).append(song)
+    for username, songs in asking.items():
+        ok = _ask(username, songs)
+        with jobs_lock:
+            if job["state"] != "active":
+                break
+            moved[username] = time.time()
+            for song in songs:
+                if ok:
+                    song.update(state="waiting", asked=time.time())
+                elif not _next_source(job, song):
+                    song["state"] = "failed"
+    if asking and job["state"] == "active":
+        _all_transfers(fresh=True)
+
+    latest = {}
+    for t in _all_transfers():
+        key = (t["username"], t.get("filename"))
+        if key not in latest or str(t.get("requestedAt") or "") > str(latest[key].get("requestedAt") or ""):
+            latest[key] = t
+
+    stop = []
+    now = time.time()
+    with jobs_lock:
+        if job["state"] != "active":
+            return
+        pending = [s for s in job["songs"] if s["state"] in ("waiting", "downloading")]
+        for song in pending:
+            t = latest.get((song["username"], song["filename"]))
+            if t is None or t.get("id") in song["old"]:
+                if now - song.get("asked", now) > 30:  # slskd never took it
+                    _retry(job, song)
                 continue
-            for f in directory.get("files") or []:
-                if not isinstance(f, dict):
-                    continue
-                fname = str(f.get("filename") or "")
-                _, folder_name, _, base = _file_parts(fname)
-                state = str(f.get("state") or "")
-                size = int(f.get("size") or 0)
-                done = int(f.get("bytesTransferred") or 0)
-                pct = float(f.get("percentComplete") or (100.0 * done / size if size else 0.0))
-                items.append({
-                    "title": _clean_title(base),
-                    "folder": folder_name,
-                    "username": username,
-                    "state": state,
-                    "percent": round(pct, 1),
-                    "size": size,
-                    "bytes": done,
-                    "speed": int(f.get("averageSpeed") or 0),
-                })
-    # Show active downloads first, then completed/errored (capped to keep payload small).
-    def sort_key(item):
-        st = item["state"].lower()
-        if "inprogress" in st or "initializing" in st:
-            return 0
-        if "queued" in st or "requested" in st:
-            return 1
-        if "completed, succeeded" in st or "succeeded" in st:
-            return 2
-        return 3
-    items.sort(key=sort_key)
-    return {"downloads": items[:60]}
+            state = str(t.get("state") or "").lower()
+            song["id"] = t.get("id")
+            done = int(t.get("bytesTransferred") or 0)
+            if done != song["bytes"]:
+                moved[song["username"]] = now
+            song["bytes"] = done
+            song["speed"] = int(t.get("averageSpeed") or 0) if "inprogress" in state else 0
+            if "succeeded" in state:
+                song.update(state="done", bytes=song["size"], speed=0)
+                moved[song["username"]] = now
+            elif "completed" in state:
+                _retry(job, song, refused="rejected" in state)
+            else:
+                song["state"] = "downloading" if "inprogress" in state else "waiting"
+        # Nobody's sending anything: ask someone else, unless there is nobody else.
+        for song in pending:
+            if (song["state"] in ("waiting", "downloading")
+                    and now - moved.setdefault(song["username"], now) > WAIT_LIMIT):
+                before = (song["username"], song.get("id"))
+                if _next_source(job, song) and before[1]:
+                    stop.append(before)
+        if all(s["state"] in ("done", "failed") for s in job["songs"]):
+            if any(s["state"] == "done" for s in job["songs"]):
+                job["state"] = "adding"
+            else:
+                job.update(state="failed", ended=now)
+    _stop_transfers(stop)
+
+
+def _retry(job, song, refused=False):
+    """A song failed: once more from the same person (not if they refused), then someone else."""
+    if not refused and song["tries"] < 1:
+        song.update(state="new", bytes=0, speed=0, tries=song["tries"] + 1)
+    elif not _next_source(job, song):
+        song.update(state="failed", bytes=0, speed=0)
+
+
+def _scan_plex(token):
+    """Asks Plex to look for new files in its music libraries."""
+    headers = {"Accept": "application/json", "X-Plex-Token": token}
+    for base in PLEX_URLS:
+        try:
+            req = urllib.request.Request(f"{base}/library/sections", headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                sections = json.load(resp)["MediaContainer"].get("Directory") or []
+            for section in sections:
+                if section.get("type") == "artist":
+                    req = urllib.request.Request(f"{base}/library/sections/{section['key']}/refresh", headers=headers)
+                    urllib.request.urlopen(req, timeout=10).close()
+            return True
+        except Exception as err:
+            print(f"Plex scan through {base} failed: {getattr(err, 'code', type(err).__name__)}", flush=True)
+    return False
+
+
+def run_job(job):
+    moved = {}
+    shown = None
+    while job["state"] == "active":
+        try:
+            _step(job, moved)
+        except Exception as err:  # slskd restarting, say: try again
+            print(f"Download check failed: {err}", flush=True)
+        states = [s["state"] for s in job["songs"]]
+        if states != shown:
+            shown = states
+            _save_jobs()
+        if job["state"] == "active":
+            time.sleep(TICK)
+    if job["state"] == "cancelled":
+        files = {(s["username"], s["filename"]) for s in job["songs"]}
+        try:
+            _stop_transfers([
+                (t["username"], t.get("id")) for t in _all_transfers(fresh=True)
+                if (t["username"], t.get("filename")) in files and "completed" not in str(t.get("state")).lower()
+            ])
+        except Exception as err:
+            print(f"Couldn't cancel on slskd: {err}", flush=True)
+    if job["state"] == "adding":
+        # Files that aren't MP3 are converted right after they arrive; Plex should find the result.
+        converted = any(_file_ext(s["filename"]) != ".mp3" for s in job["songs"] if s["state"] == "done")
+        time.sleep(TICK * (12 if converted else 3))
+        token = job_tokens.get(job["id"])
+        if token:
+            _scan_plex(token)
+            time.sleep(TICK * 4)
+        with jobs_lock:
+            if job["state"] == "adding":
+                failed = any(s["state"] == "failed" for s in job["songs"])
+                job.update(state="partial" if failed else "done", ended=time.time())
+    _save_jobs()
+
+
+def job_action(account, token, job_id, action):
+    with jobs_lock:
+        mine = [j for j in jobs if j["account"] == account and (j["id"] == job_id or not job_id)]
+        if action == "clear":
+            for job in mine:
+                if job["state"] not in ACTIVE:
+                    jobs.remove(job)
+                    job_tokens.pop(job["id"], None)
+        elif not job_id or not mine:
+            raise ValueError("That download isn't in the list any more.")
+        elif action == "cancel":
+            job = mine[0]
+            if job["state"] == "active":
+                job["state"] = "cancelled"  # its thread stops the transfers
+            if job["state"] != "adding":
+                jobs.remove(job)
+                job_tokens.pop(job["id"], None)
+        elif action == "retry":
+            job = mine[0]
+            if job["state"] in ("failed", "partial"):
+                for song in job["songs"]:
+                    if song["state"] == "failed":
+                        song["source"] = -1
+                        if not _next_source(job, song):
+                            song.update(source=0, state="new", tries=0)
+                job.update(state="active", ended=0)
+                job_tokens[job["id"]] = token
+                threading.Thread(target=run_job, args=(job,), daemon=True).start()
+        else:
+            raise ValueError("Unknown action")
+    _save_jobs()
+    return {"ok": True}
+
+
+def _songs_text(count):
+    return f"{count} song" + ("" if count == 1 else "s")
+
+
+def _speed_text(speed):
+    return f" · {speed / 1048576:.1f} MB/s" if speed >= 104858 else f" · {speed // 1024} KB/s" if speed >= 1024 else ""
+
+
+def _job_row(job):
+    songs = job["songs"]
+    done = sum(s["state"] == "done" for s in songs)
+    speed = sum(s["speed"] for s in songs)
+    size = sum(s["size"] for s in songs)
+    have = sum(min(s["bytes"], s["size"]) for s in songs)
+    percent = 100.0 * have / size if size else 100.0 * done / len(songs)
+    album = len(songs) > 1
+    status = job["state"]
+    # `state` keeps slskd's words, which older app versions read.
+    if status == "active":
+        if any(s["state"] == "downloading" for s in songs):
+            status, state = "downloading", "InProgress"
+            detail = (f"{done} of {_songs_text(len(songs))}" if album else f"{percent:.0f}%") + _speed_text(speed)
+        elif all(s["state"] == "new" and s["source"] == 0 for s in songs):
+            status, state, detail = "starting", "Queued", "Starting…"
+        else:
+            status, state = "waiting", "Queued"
+            detail = f"{done} of {_songs_text(len(songs))} · waiting" if done else (
+                "Trying someone else…" if any(s["source"] > 0 for s in songs) else "Waiting for their turn to send")
+    elif status == "adding":
+        state, percent, detail = "Completed, Succeeded", 100.0, "Adding to your library…"
+    elif status == "done":
+        state, percent, detail = "Completed, Succeeded", 100.0, "In your library"
+    elif status == "partial":
+        state, detail = "Completed, Succeeded", f"Got {done} of {_songs_text(len(songs))}"
+    else:
+        state, detail = "Completed, Errored", "Nobody could send it right now"
+    return {
+        "id": job["id"], "title": job["title"], "artist": job["artist"], "cover": job["cover"],
+        "kind": job["kind"], "folder": job["artist"], "username": songs[0]["username"],
+        "state": state, "status": status, "detail": detail, "done": done, "total": len(songs),
+        "percent": round(percent, 1), "size": size, "bytes": have, "speed": speed,
+    }
+
+
+def slsk_downloads(account):
+    now = time.time()
+    with jobs_lock:
+        for job in [j for j in jobs if j["state"] not in ACTIVE and now - j["ended"] > KEEP_FINISHED]:
+            jobs.remove(job)
+            job_tokens.pop(job["id"], None)
+        known = {(s["username"], s["filename"]) for j in jobs for s in j["songs"]}
+        rows = [_job_row(j) for j in jobs if j["account"] == account]
+    rows.sort(key=lambda r: r["status"] in ("done", "partial", "failed"))
+    # Downloads started on slskd's own page, one row per folder while they last.
+    folders = {}
+    for t in _all_transfers():
+        state = str(t.get("state") or "")
+        if "completed" in state.lower() or (t["username"], t.get("filename")) in known:
+            continue
+        folder, folder_name, _, _ = _file_parts(str(t.get("filename") or ""))
+        folders.setdefault((t["username"], folder), (folder_name, []))[1].append(t)
+    for (username, _), (folder_name, files) in folders.items():
+        size = sum(int(t.get("size") or 0) for t in files)
+        have = sum(int(t.get("bytesTransferred") or 0) for t in files)
+        speed = sum(int(t.get("averageSpeed") or 0) for t in files)
+        moving = any("inprogress" in str(t.get("state")).lower() for t in files)
+        rows.append({
+            "id": "", "title": folder_name, "artist": "", "cover": "", "kind": "album", "folder": folder_name,
+            "username": username, "state": "InProgress" if moving else "Queued",
+            "status": "downloading" if moving else "waiting",
+            "detail": f"{_songs_text(len(files))} left" + (_speed_text(speed) if moving else " · waiting"),
+            "done": 0, "total": len(files), "percent": round(100.0 * have / size, 1) if size else 0.0,
+            "size": size, "bytes": have, "speed": speed,
+        })
+    return {"downloads": rows[:40]}
 
 
 class TooBig(Exception):
@@ -952,12 +1373,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body=None):
         data = b"" if body is None else json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:  # the app closed or lost its connection
+            self.close_connection = True
 
     def account(self, hub=False):
         account = account_for(self.headers.get("X-Plex-Token", ""))
@@ -1013,7 +1437,7 @@ class Handler(BaseHTTPRequestHandler):
             if account is None:
                 return
             try:
-                return self.reply(200, slsk_downloads())
+                return self.reply(200, slsk_downloads(account))
             except Exception as err:
                 return self.reply(502, {"error": str(err)})
 
@@ -1043,7 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
-        account = self.account(hub=(url.path == "/slsk/download"))
+        account = self.account(hub=url.path.startswith("/slsk/"))
         if account is None:
             return
         try:
@@ -1059,12 +1483,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if url.path == "/slsk/download":
             try:
-                result = slsk_download(body.get("username"), body.get("files"))
+                result = slsk_download(account, self.headers.get("X-Plex-Token", ""), body)
                 return self.reply(200, result)
             except ValueError as err:
                 return self.reply(400, {"error": str(err)})
             except Exception as err:
                 return self.reply(502, {"error": str(err)})
+
+        if url.path == "/slsk/job":
+            try:
+                return self.reply(200, job_action(
+                    account, self.headers.get("X-Plex-Token", ""),
+                    str(body.get("id") or ""), str(body.get("action") or "")))
+            except ValueError as err:
+                return self.reply(400, {"error": str(err)})
 
         client = str(body.get("client") or "")[:64]
         if not client:
@@ -1107,8 +1539,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    load_jobs()
+    server = Server(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
     print(f"Sonic jam & music hub relay on port {PORT}", flush=True)
     server.serve_forever()

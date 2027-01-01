@@ -1,0 +1,238 @@
+"""Runs the relay against a pretend slskd and Plex. No Soulseek, no real files.
+
+python relay/test_downloads.py
+"""
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+
+transfers = {}  # id -> transfer
+behaviour = {}  # person -> "good" | "refuses" | "offline" | "silent" | "errors-once" | "slow"
+asked = []  # (person, filename)
+scans = []
+hits = {"search": 0}
+shares = {}  # person -> [filenames]
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, body, status=200):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/library/sections":
+            return self.send({"MediaContainer": {"Directory": [{"key": "4", "type": "artist"}, {"key": "1", "type": "movie"}]}})
+        if self.path.startswith("/library/sections/"):
+            scans.append((self.path, self.headers["X-Plex-Token"]))
+            return self.send({})
+        if self.path.endswith("/responses"):
+            return self.send([
+                {"username": u, "hasFreeUploadSlot": True, "queueLength": 0, "uploadSpeed": 9000000 - i * 1000000,
+                 "files": [{"filename": f, "size": 1000, "bitRate": 320} for f in files]}
+                for i, (u, files) in enumerate(shares.items())])
+        if "/searches/" in self.path:
+            return self.send({"isComplete": True, "responseCount": len(shares)})
+        if self.path.endswith("/transfers/downloads"):
+            people = {}
+            for t in transfers.values():
+                how = behaviour.get(t["username"], "good")
+                if "Completed" not in t["state"]:
+                    t["looks"] += 1
+                    if how == "refuses":
+                        t["state"] = "Completed, Rejected"
+                    elif how == "errors-once" and sum(a == (t["username"], t["filename"]) for a in asked) == 1:
+                        t["state"] = "Completed, Errored"
+                    elif how == "slow":
+                        t.update(state="InProgress", bytesTransferred=400, averageSpeed=2097152)
+                    elif how in ("good", "errors-once"):
+                        if t["looks"] > 1:
+                            t.update(state="Completed, Succeeded", bytesTransferred=t["size"])
+                        else:
+                            t.update(state="InProgress", bytesTransferred=500)
+                people.setdefault(t["username"], []).append(t)
+            return self.send([{"username": u, "directories": [{"files": f}]} for u, f in people.items()])
+        self.send({})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/searches"):
+            hits["search"] += 1
+            return self.send({})
+        person = unquote(self.path.rsplit("/", 1)[1])
+        if behaviour.get(person) == "offline":
+            return self.send("User is offline", 500)
+        for f in body:
+            asked.append((person, f["filename"]))
+            key = str(len(asked))
+            transfers[key] = {"id": key, "username": person, "filename": f["filename"], "size": f["size"], "looks": 0,
+                              "state": "Queued, Remotely", "bytesTransferred": 0, "requestedAt": f"{len(asked):09}"}
+        self.send({}, 201)
+
+    def do_DELETE(self):
+        if "/transfers/" in self.path:
+            transfers[self.path.rsplit("/", 1)[1]]["state"] = "Completed, Cancelled"
+        self.send({})
+
+
+fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{fake.server_port}"
+os.environ.update(SLSKD_URL=base, PLEX_URL=base, JAM_TEST="1", HUB_TICK="0.02", HUB_WAIT_LIMIT="0.3",
+                  HUB_JOBS=os.path.join(tempfile.mkdtemp(), "jobs.json"))
+import relay  # noqa: E402
+
+relay._itunes_search = lambda *args, **kwargs: []
+server = relay.Server(("127.0.0.1", 0), relay.Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def call(path, body=None, account="me"):
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}",
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"X-Plex-Token": account})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+def files(person, count=3):
+    return [f"{person}\\Example Band\\First Light\\0{n} - Song {word}.mp3"
+            for n, word in zip(range(1, count + 1), ("Alpha", "Beta", "Gamma"))]
+
+
+class Downloads(unittest.TestCase):
+    def setUp(self):
+        for store in (transfers, behaviour, asked, scans, shares, relay._others, relay._searches):
+            store.clear()
+        relay._bad_peers_cache = (0.0, set())
+        with relay.jobs_lock:
+            relay.jobs.clear()
+
+    def get(self, people):
+        behaviour.update(people)
+        for person in people:
+            shares.setdefault(person, files(person))
+        result = call("/slsk/search?q=example+band+first+light&kind=album")["results"][0]
+        self.assertEqual(result["username"], next(iter(people)))
+        call("/slsk/download", result)
+        return result
+
+    def wait(self, *statuses):
+        for _ in range(400):
+            rows = call("/slsk/downloads")["downloads"]
+            if rows and rows[0]["status"] in statuses:
+                return rows[0]
+            time.sleep(0.02)
+        self.fail(f"never {statuses}: {rows}")
+
+    def test_album_arrives_and_plex_looks(self):
+        self.get({"ann": "good"})
+        row = self.wait("done")
+        self.assertEqual((row["done"], row["total"], row["percent"], row["detail"]), (3, 3, 100.0, "In your library"))
+        self.assertEqual(scans, [("/library/sections/4/refresh", "me")])
+        self.assertIn("succeeded", row["state"].lower())
+
+    def test_moves_on_when_refused_offline_or_silent(self):
+        self.get({"ann": "refuses", "bob": "offline", "cat": "silent", "dan": "good"})
+        self.assertEqual(self.wait("done", "failed", "partial")["status"], "done")
+        self.assertEqual({f for p, f in asked if p == "dan"}, set(files("dan")))
+        self.assertTrue(all("Completed" in t["state"] for t in transfers.values()))
+
+    def test_only_missing_songs_come_from_someone_else(self):
+        shares["ann"] = files("ann")
+        self.get({"ann": "good", "bob": "good"})
+        # Ann's second song breaks off twice.
+        real = Fake.do_GET
+
+        def broken(handler):
+            for t in transfers.values():
+                if t["username"] == "ann" and "Beta" in t["filename"]:
+                    t["state"] = "Completed, Errored"
+            real(handler)
+        Fake.do_GET = broken
+        try:
+            self.wait("done")
+        finally:
+            Fake.do_GET = real
+        self.assertEqual([f for p, f in asked if p == "bob"], [files("bob")[1]])
+
+    def test_same_person_gets_a_second_chance(self):
+        self.get({"ann": "errors-once"})
+        self.wait("done")
+        self.assertEqual(len(asked), 6)
+
+    def test_failure_then_retry(self):
+        self.get({"ann": "refuses"})
+        row = self.wait("failed")
+        self.assertEqual(scans, [])
+        behaviour["ann"] = "good"
+        call("/slsk/job", {"id": row["id"], "action": "retry"})
+        self.wait("done")
+
+    def test_waits_when_there_is_nobody_else(self):
+        self.get({"ann": "silent"})
+        time.sleep(0.6)
+        self.assertEqual(self.wait("waiting")["detail"], "Waiting for their turn to send")
+        self.assertEqual(len(asked), 3)
+
+    def test_cancel(self):
+        self.get({"ann": "slow"})
+        row = self.wait("downloading")
+        self.assertEqual(row["detail"], "0 of 3 songs · 6.0 MB/s")
+        call("/slsk/job", {"id": row["id"], "action": "cancel"})
+        time.sleep(0.2)
+        self.assertEqual(call("/slsk/downloads")["downloads"], [])
+        self.assertTrue(all(t["state"] == "Completed, Cancelled" for t in transfers.values()))
+
+    def test_twice_is_one_and_others_cannot_see_it(self):
+        result = self.get({"ann": "slow"})
+        call("/slsk/download", result)
+        self.assertEqual(len(call("/slsk/downloads")["downloads"]), 1)
+        self.assertEqual(call("/slsk/downloads", account="stranger")["downloads"], [])
+
+    def test_old_finished_files_are_not_shown_or_mistaken(self):
+        name = files("ann")[0]
+        transfers["old"] = {"id": "old", "username": "ann", "filename": name, "size": 1000, "looks": 9,
+                            "state": "Completed, Succeeded", "bytesTransferred": 1000, "requestedAt": "0"}
+        self.assertEqual(call("/slsk/downloads")["downloads"], [])
+        self.get({"ann": "slow"})
+        time.sleep(0.2)
+        self.assertEqual(self.wait("downloading")["done"], 0)
+
+    def test_old_apps_send_only_files(self):
+        behaviour["ann"] = "good"
+        call("/slsk/download", {"username": "ann", "files": [{"filename": f, "size": 1000} for f in files("ann")]})
+        self.assertEqual(self.wait("done")["title"], "First Light")
+
+    def test_clear_and_restart(self):
+        self.get({"ann": "good"})
+        self.wait("done")
+        time.sleep(0.1)
+        relay.jobs.clear()
+        relay.load_jobs()
+        self.assertEqual(len(relay.jobs), 1)
+        self.assertNotIn("token", open(relay.JOBS_FILE).read())
+        call("/slsk/job", {"id": "", "action": "clear"})
+        self.assertEqual(call("/slsk/downloads")["downloads"], [])
+
+    def test_same_search_is_answered_from_memory(self):
+        shares["ann"] = files("ann")
+        before = hits["search"]
+        for _ in range(3):
+            call("/slsk/search?q=example+band+first+light&kind=album")
+        self.assertEqual(hits["search"] - before, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

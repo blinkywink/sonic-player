@@ -54,6 +54,57 @@ pub struct SlskDownload {
     pub bytes: u64,
     #[serde(default)]
     pub speed: u64,
+    /// The download's id ("" when it was started on slskd's own page).
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub cover: String,
+    /// "starting", "waiting", "downloading", "adding", "done", "partial" or "failed"
+    #[serde(default)]
+    pub status: String,
+    /// What to show under the title ("3 of 12 songs · 1.2 MB/s").
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl SlskDownload {
+    pub fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "partial" | "failed")
+    }
+
+    /// Who it's by and how it's going, on one line.
+    pub fn line(&self) -> String {
+        let detail = if self.detail.is_empty() { format!("{:.0}%", self.percent) } else { self.detail.clone() };
+        if self.artist.is_empty() || self.status == "downloading" { detail } else { format!("{} · {detail}", self.artist) }
+    }
+}
+
+/// The music you already have, to mark it in search results.
+#[derive(Default)]
+pub struct Owned(std::collections::HashSet<(bool, String, String)>);
+
+impl Owned {
+    pub fn add(&mut self, song: bool, title: &str, artist: &str) {
+        self.0.insert((song, plain(title), plain(artist)));
+    }
+
+    pub fn has(&self, item: &SlskResult) -> bool {
+        // Album artists come with the year: "The Example Band (2013)".
+        let artist = match item.artist.rsplit_once(" (") {
+            Some((name, year)) if year.len() == 5 && year.ends_with(')') => name,
+            _ => &item.artist,
+        };
+        self.0.contains(&(item.kind != "album", plain(&item.title), plain(artist)))
+    }
+}
+
+/// Letters and digits only, so small differences in writing don't matter.
+fn plain(text: &str) -> String {
+    let text = text.trim().to_lowercase().replace('&', "and");
+    let text = text.strip_suffix(" - ep").or_else(|| text.strip_suffix(" - single")).unwrap_or(&text);
+    text.strip_prefix("the ").unwrap_or(text).chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -129,7 +180,7 @@ pub fn search(candidates: &[String], token: &str, query: &str, kind: &str) -> Re
     }
     let base = find_base(candidates)
         .context("Can't reach the jam server. Check the address in Settings.")?;
-    let resp = client(25)
+    let resp = client(40)
         .get(format!("{base}/slsk/search"))
         .query(&[("q", query), ("kind", kind)])
         .header("X-Plex-Token", token)
@@ -145,15 +196,36 @@ pub fn search(candidates: &[String], token: &str, query: &str, kind: &str) -> Re
     Ok(reply.results)
 }
 
-pub fn download(candidates: &[String], token: &str, username: &str, files: &[SlskFile]) -> Result<()> {
+/// Starts downloading a search result. Returns the download's id ("" from an older server).
+pub fn download(candidates: &[String], token: &str, item: &SlskResult) -> Result<String> {
     let base = find_base(candidates)
         .context("Can't reach the jam server. Check the address in Settings.")?;
     let resp = client(20)
         .post(format!("{base}/slsk/download"))
         .header("X-Plex-Token", token)
-        .json(&serde_json::json!({ "username": username, "files": files }))
+        .json(&serde_json::json!({
+            "username": item.username, "files": item.files, "title": item.title,
+            "artist": item.artist, "cover": item.cover, "kind": item.kind,
+        }))
         .send()
         .context("Couldn't send download to the jam server")?;
+    if !resp.status().is_success() {
+        bail!("{}", error_text(resp));
+    }
+    let reply: serde_json::Value = resp.json().unwrap_or_default();
+    Ok(reply["id"].as_str().unwrap_or_default().to_owned())
+}
+
+/// "cancel" or "retry" one download, or "clear" the finished ones (with an empty id).
+pub fn job_action(candidates: &[String], token: &str, id: &str, action: &str) -> Result<()> {
+    let base = find_base(candidates)
+        .context("Can't reach the jam server. Check the address in Settings.")?;
+    let resp = client(15)
+        .post(format!("{base}/slsk/job"))
+        .header("X-Plex-Token", token)
+        .json(&serde_json::json!({ "id": id, "action": action }))
+        .send()
+        .context("Couldn't reach the jam server")?;
     if !resp.status().is_success() {
         bail!("{}", error_text(resp));
     }
@@ -262,5 +334,25 @@ pub fn format_size(bytes: u64) -> String {
         format!("{} KB", bytes / 1024)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_music_is_recognised() {
+        let mut owned = Owned::default();
+        owned.add(false, "First Light", "The Example Band");
+        owned.add(true, "Alpha & Beta", "Example Band");
+        let item = |kind: &str, title: &str, artist: &str| SlskResult {
+            kind: kind.into(), title: title.into(), artist: artist.into(), ..Default::default()
+        };
+        assert!(owned.has(&item("album", "First Light - EP", "Example Band (2013)")));
+        assert!(owned.has(&item("track", "Alpha and Beta", "The Example Band")));
+        assert!(!owned.has(&item("track", "First Light", "Example Band")));
+        assert!(!owned.has(&item("album", "First Light (Deluxe)", "Example Band")));
+        assert!(!owned.has(&item("album", "First Light", "Somebody Else")));
     }
 }

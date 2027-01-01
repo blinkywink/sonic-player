@@ -117,6 +117,8 @@ enum Event {
     NowArt(String, Option<Vec<u8>>),
     /// An album's tracks to add to the queue (fetched because they weren't saved).
     Enqueue(Result<Vec<Entry>>),
+    /// The same, to play right after the current song.
+    PlayNext(Result<Vec<Entry>>),
     /// Album tracks loaded in bulk (replacing the saved ones after a refresh).
     TracksLoaded(HashMap<String, Vec<Entry>>, bool),
     /// The next song, opened ahead of time for gapless playback.
@@ -131,8 +133,12 @@ enum Event {
     /// Soulseek / Add music screen.
     SlskSearch(u64, Result<Vec<hub::SlskResult>>),
     SlskCover(u64, usize, Option<Art>),
-    SlskDownloadDone(usize, Result<()>),
-    SlskDownloads(Result<Vec<hub::SlskDownload>>),
+    /// A "Get" was accepted (or not): the search it belongs to, the row, the download's id.
+    SlskDownloadDone(u64, usize, Result<String>),
+    SlskDownloads(u64, Result<Vec<hub::SlskDownload>>),
+    SlskDownloadCover(String, Option<Art>),
+    /// Cancel, retry or clear was sent.
+    SlskJob(Result<()>),
     /// Album deletion result.
     Deleted(String, Result<()>),
     /// High-res cover picker.
@@ -200,6 +206,8 @@ struct Settings {
     libraries: Vec<String>,
     /// Albums per row in the library (2–4).
     columns: u32,
+    /// 0 artist, 1 recently added, 2 album name, 3 newest release.
+    sort: u32,
     eq_preset: usize,
     normalizer: bool,
     online_lyrics: bool,
@@ -218,6 +226,7 @@ impl Default for Settings {
         Self {
             libraries: Vec::new(),
             columns: 3,
+            sort: 0,
             eq_preset: 0,
             normalizer: true,
             online_lyrics: true,
@@ -325,11 +334,17 @@ fn sort_text(text: &str) -> String {
     lower.strip_prefix("the ").map(str::to_owned).unwrap_or(lower)
 }
 
-/// Artist A–Z, then each artist's albums newest first.
-fn sort_albums(albums: &mut [Entry]) {
+/// Artist A–Z, then each artist's albums newest first; or another order from `Settings::sort`.
+fn sort_albums(albums: &mut [Entry], sort: u32) {
     albums.sort_by_cached_key(|album| {
         (sort_text(&album.parent_title), std::cmp::Reverse(album.year), sort_text(&album.title))
     });
+    match sort {
+        1 => albums.sort_by_key(|album| std::cmp::Reverse(album.added_at)),
+        2 => albums.sort_by_cached_key(|album| sort_text(&album.title)),
+        3 => albums.sort_by_key(|album| std::cmp::Reverse(album.year)),
+        _ => {}
+    }
 }
 
 struct App {
@@ -340,6 +355,8 @@ struct App {
     /// Album indices shown in each grid row (after search).
     rows: Vec<Vec<usize>>,
     query: String,
+    /// Songs matching the search: album key and place in its track list.
+    song_hits: Vec<(String, usize)>,
     tracks: HashMap<String, Vec<Entry>>,
     open_album: String,
     art: HashMap<String, Image>,
@@ -443,8 +460,16 @@ struct App {
     slsk_gen: u64,
     slsk_items: Vec<hub::SlskResult>,
     slsk_poll_at: Instant,
-    slsk_had_downloads: bool,
-    slsk_last_screen: i32,
+    /// Replies to polls sent before the last change are ignored.
+    slsk_poll_gen: u64,
+    /// Rows of the current search that were asked for, and their download ids.
+    slsk_asked: HashMap<usize, String>,
+    /// Downloads still going, and the ones known to have ended (None before the first look).
+    slsk_active: usize,
+    slsk_ended: Option<HashSet<String>>,
+    slsk_dl_ids: Vec<String>,
+    slsk_covers: HashMap<String, Image>,
+    slsk_covers_pending: HashSet<String>,
     slsk_model: Rc<VecModel<SlskItem>>,
     slsk_dl_model: Rc<VecModel<SlskDownloadItem>>,
     /// Delete confirmation target (album rating key).
@@ -484,6 +509,22 @@ impl App {
                     || album.parent_title.to_lowercase().contains(&query)
             })
             .collect();
+        // Songs by name, best matches first (names that start with it, then shorter ones).
+        self.song_hits.clear();
+        if query.chars().count() >= 2 {
+            let mut hits: Vec<(bool, usize, &str, usize)> = Vec::new();
+            for (album, tracks) in &self.tracks {
+                for (index, track) in tracks.iter().enumerate() {
+                    let title = track.title.to_lowercase();
+                    if title.contains(&query) {
+                        hits.push((!title.starts_with(&query), title.len(), album, index));
+                    }
+                }
+            }
+            hits.sort_unstable();
+            self.song_hits = hits.iter().take(3).map(|hit| (hit.2.to_owned(), hit.3)).collect();
+        }
+        self.publish_song_hits(ui);
         self.rows = visible.chunks(columns).map(<[usize]>::to_vec).collect();
         ui.set_columns(columns as i32);
         ui.set_album_rows(ModelRc::new(VecModel::from(
@@ -491,6 +532,21 @@ impl App {
                 .iter()
                 .map(|row| AlbumRow {
                     items: ModelRc::new(VecModel::from(row.iter().map(|&i| i as i32).collect::<Vec<_>>())),
+                })
+                .collect::<Vec<_>>(),
+        )));
+    }
+
+    fn publish_song_hits(&self, ui: &MobileApp) {
+        ui.set_song_hits(ModelRc::new(VecModel::from(
+            self.song_hits
+                .iter()
+                .filter_map(|(album, index)| self.tracks.get(album)?.get(*index))
+                .map(|track| QueueItem {
+                    title: track.title.as_str().into(),
+                    artist: format!("{} · {}", track.artist(), track.parent_title).into(),
+                    art: self.cover_for(track),
+                    current: false,
                 })
                 .collect::<Vec<_>>(),
         )));
@@ -515,6 +571,7 @@ impl App {
 
     fn publish_settings(&self, ui: &MobileApp) {
         ui.set_columns(self.settings.columns.clamp(2, 4) as i32);
+        ui.set_sort(self.settings.sort.min(3) as i32);
         ui.set_eq_preset(self.settings.eq_preset.min(eq::PRESETS.len() - 1) as i32);
         ui.set_normalizer(self.settings.normalizer);
         ui.set_online_lyrics(self.settings.online_lyrics);
@@ -536,10 +593,101 @@ impl App {
             return;
         }
         let token = plex.account_token();
-        let tx = self.tx.clone();
+        let (tx, generation) = (self.tx.clone(), self.slsk_poll_gen);
         thread::spawn(move || {
-            let _ = tx.send(Event::SlskDownloads(hub::downloads(&candidates, &token)));
+            let _ = tx.send(Event::SlskDownloads(generation, hub::downloads(&candidates, &token)));
         });
+    }
+
+    fn show_downloads(&mut self, ui: &MobileApp, list: Vec<hub::SlskDownload>) {
+        for url in list.iter().map(|dl| &dl.cover).filter(|url| !url.is_empty()) {
+            if !self.slsk_covers.contains_key(url) && self.slsk_covers_pending.insert(url.clone()) {
+                let (url, tx) = (url.clone(), self.tx.clone());
+                thread::spawn(move || {
+                    let art = hub::fetch_image_bytes(&url).and_then(|bytes| decode(&bytes, 144));
+                    let _ = tx.send(Event::SlskDownloadCover(url, art));
+                });
+            }
+        }
+        let rows: Vec<SlskDownloadItem> = list
+            .iter()
+            .map(|dl| SlskDownloadItem {
+                id: dl.id.as_str().into(),
+                title: dl.title.as_str().into(),
+                detail: dl.line().into(),
+                status: dl.status.as_str().into(),
+                percent: dl.percent,
+                cover: self.slsk_covers.get(&dl.cover).cloned().unwrap_or_default(),
+            })
+            .collect();
+        // The same downloads: update them in place, so the bars glide and taps aren't lost.
+        let ids: Vec<String> = list.iter().map(|dl| dl.id.clone()).collect();
+        if ids == self.slsk_dl_ids {
+            for (index, row) in rows.into_iter().enumerate() {
+                if self.slsk_dl_model.row_data(index).as_ref() != Some(&row) {
+                    self.slsk_dl_model.set_row_data(index, row);
+                }
+            }
+        } else {
+            self.slsk_dl_model.set_vec(rows);
+            self.slsk_dl_ids = ids;
+        }
+        self.slsk_active = list.iter().filter(|dl| !dl.finished()).count();
+        ui.set_slsk_active(self.slsk_active as i32);
+        ui.set_slsk_finished(list.iter().any(hub::SlskDownload::finished));
+
+        // Keep the buttons in the search results in step.
+        for (&index, id) in &self.slsk_asked {
+            let state = match list.iter().find(|dl| dl.id == *id).map(|dl| dl.status.as_str()) {
+                Some("done" | "partial") => "owned",
+                None | Some("failed") => "",
+                Some(_) => "added",
+            };
+            if !id.is_empty()
+                && let Some(mut row) = self.slsk_model.row_data(index)
+                && row.state != state
+            {
+                row.state = state.into();
+                self.slsk_model.set_row_data(index, row);
+            }
+        }
+
+        // Something just ended: say so, and bring new music into the library.
+        let ended: HashSet<String> = list.iter().filter(|dl| dl.finished()).map(|dl| dl.id.clone()).collect();
+        if let Some(before) = self.slsk_ended.replace(ended) {
+            let new: Vec<_> = list.iter().filter(|dl| dl.finished() && !before.contains(&dl.id)).collect();
+            if let Some(dl) = new.first() {
+                ui.set_toast(match dl.status.as_str() {
+                    "failed" => format!("“{}” couldn't be downloaded", dl.title).into(),
+                    "partial" => format!("Most of “{}” is in your library", dl.title).into(),
+                    _ => format!("“{}” is in your library", dl.title).into(),
+                });
+            }
+            if new.iter().any(|dl| dl.status != "failed")
+                && let Some(plex) = self.plex.clone()
+            {
+                let (tx, wanted) = (self.tx.clone(), self.settings.libraries.clone());
+                thread::spawn(move || {
+                    plex.refresh_sections(&wanted);
+                    thread::sleep(Duration::from_secs(6));
+                    if let Ok(albums) = plex.albums(&wanted) {
+                        let _ = tx.send(Event::Library(Ok((plex, albums))));
+                    }
+                });
+            }
+        }
+    }
+
+    /// What's already in the library, to mark it in search results.
+    fn owned(&self) -> hub::Owned {
+        let mut owned = hub::Owned::default();
+        for album in &self.albums {
+            owned.add(false, &album.title, &album.parent_title);
+        }
+        for track in self.tracks.values().flatten() {
+            owned.add(true, &track.title, track.artist());
+        }
+        owned
     }
 
     fn start_jam(&mut self) {
@@ -905,6 +1053,7 @@ impl App {
         ui.set_album_artist(album.parent_title.as_str().into());
         ui.set_album_year(if album.year > 0 { album.year.to_string().into() } else { "".into() });
         ui.set_album_art(self.art.get(key).cloned().unwrap_or_default());
+        ui.set_album_summary("".into());
         ui.set_screen(1);
         self.fetch_art(&album);
         if self.tracks.contains_key(key) {
@@ -928,6 +1077,13 @@ impl App {
     fn publish_tracks(&self, ui: &MobileApp) {
         let playing = self.queue.get(self.current).map(|t| t.rating_key.clone());
         let tracks = self.tracks.get(&self.open_album).cloned().unwrap_or_default();
+        let minutes = (tracks.iter().map(|track| track.duration).sum::<u64>() + 30_000) / 60_000;
+        let songs = if tracks.len() == 1 { "1 song".to_owned() } else { format!("{} songs", tracks.len()) };
+        ui.set_album_summary(match minutes {
+            _ if tracks.is_empty() => "".into(),
+            0..60 => format!("{songs} · {} min", minutes.max(1)).into(),
+            _ => format!("{songs} · {} h {} min", minutes / 60, minutes % 60).into(),
+        });
         ui.set_tracks(ModelRc::new(VecModel::from(
             tracks
                 .iter()
@@ -1049,6 +1205,41 @@ impl App {
         }
         self.queue_edited = true;
         ui.set_toast(if count == 1 { "Added to queue".into() } else { format!("Added {count} songs to queue").into() });
+    }
+
+    /// Puts songs right after the current one (or plays them when nothing is queued).
+    fn play_next(&mut self, ui: &MobileApp, tracks: Vec<Entry>) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.queue.is_empty() || self.current >= self.queue.len() {
+            self.play_list(ui, tracks, 0);
+            self.queue_edited = true;
+            return;
+        }
+        let at = self.current + 1;
+        self.queue.splice(at..at, tracks);
+        self.shuffled = true; // a mixed queue: level songs by track
+        self.queue_changed(ui);
+        ui.set_toast("Plays next".into());
+    }
+
+    /// What comes after the current song changed by hand: whatever was lined up to
+    /// play next is let go, unless it still is next.
+    fn queue_changed(&mut self, ui: &MobileApp) {
+        self.queue_edited = true;
+        let upcoming = self.queue.get(self.current + 1).map(|track| track.rating_key.clone());
+        if let Some((key, queued)) = self.next.clone()
+            && Some(&key) != upcoming.as_ref()
+        {
+            if queued {
+                let playing = self.playing;
+                self.restart_output(playing);
+            } else {
+                self.next = None;
+            }
+        }
+        self.publish_queue(ui);
     }
 
     fn play_list(&mut self, ui: &MobileApp, tracks: Vec<Entry>, start: usize) {
@@ -1550,7 +1741,7 @@ impl App {
                 ui.set_connecting(false);
                 ui.set_signed_in(true);
                 ui.set_status(format!("{} albums from Plex.", albums.len()).into());
-                sort_albums(&mut albums);
+                sort_albums(&mut albums, self.settings.sort);
                 // Album tracks and loudness in the background: only what isn't saved
                 // yet, or everything after a refresh. Saved for the next run.
                 let (loader, wanted) = (plex.clone(), self.settings.libraries.clone());
@@ -1602,7 +1793,7 @@ impl App {
             Event::Local(Ok(albums)) if self.plex.is_none() && !albums.is_empty() => {
                 ui.set_status(format!("{} local albums (desktop test mode).", albums.len()).into());
                 self.albums = albums.iter().map(|(album, _)| album.clone()).collect();
-                sort_albums(&mut self.albums);
+                sort_albums(&mut self.albums, self.settings.sort);
                 self.tracks = albums.into_iter().map(|(album, tracks)| (album.rating_key, tracks)).collect();
                 self.publish_albums(ui);
             }
@@ -1737,7 +1928,9 @@ impl App {
                 match result {
                     Ok(items) => {
                         let count = items.len();
+                        let owned = self.owned();
                         self.slsk_items = items;
+                        self.slsk_asked.clear();
                         let rows: Vec<SlskItem> = self
                             .slsk_items
                             .iter()
@@ -1765,7 +1958,7 @@ impl App {
                                     quality: item.quality.as_str().into(),
                                     meta: meta.into(),
                                     cover: Image::default(),
-                                    queued: false,
+                                    state: if owned.has(item) { "owned".into() } else { "".into() },
                                 }
                             })
                             .collect();
@@ -1801,43 +1994,43 @@ impl App {
                 }
             }
             Event::SlskCover(..) => {}
-            Event::SlskDownloadDone(index, result) => match result {
-                Ok(()) => {
-                    self.slsk_had_downloads = true;
-                    if let Some(mut row) = self.slsk_model.row_data(index) {
-                        row.queued = true;
-                        self.slsk_model.set_row_data(index, row);
+            Event::SlskDownloadDone(generation, index, result) => {
+                self.slsk_poll_gen += 1;
+                let row = if generation == self.slsk_gen { self.slsk_model.row_data(index) } else { None };
+                if let Some(mut row) = row {
+                    row.state = if result.is_ok() { "added".into() } else { "".into() };
+                    self.slsk_model.set_row_data(index, row);
+                }
+                match result {
+                    Ok(id) => {
+                        if generation == self.slsk_gen {
+                            self.slsk_asked.insert(index, id);
+                        }
+                        self.slsk_ended.get_or_insert_default();
+                        self.poll_slsk_downloads();
                     }
-                    ui.set_toast("Queued on Soulseek!".into());
+                    Err(err) => ui.set_toast(format!("Couldn't start the download: {err}").into()),
+                }
+            }
+            Event::SlskDownloads(generation, result) => {
+                if generation == self.slsk_poll_gen
+                    && let Ok(list) = result
+                {
+                    self.show_downloads(ui, list);
+                }
+            }
+            Event::SlskDownloadCover(url, art) => {
+                if let Some(art) = art {
+                    self.slsk_covers.insert(url, Image::from_rgba8(art));
                     self.poll_slsk_downloads();
                 }
-                Err(err) => ui.set_slsk_status(format!("Download failed: {err}").into()),
-            },
-            Event::SlskDownloads(result) => {
-                if let Ok(list) = result {
-                    let rows: Vec<SlskDownloadItem> = list
-                        .into_iter()
-                        .map(|dl| {
-                            let label = if dl.state.to_lowercase().contains("succeeded") {
-                                "Done"
-                            } else if dl.state.to_lowercase().contains("inprogress") {
-                                "Downloading"
-                            } else if dl.state.to_lowercase().contains("queued") {
-                                "Queued"
-                            } else if dl.state.to_lowercase().contains("errored") || dl.state.to_lowercase().contains("rejected") {
-                                "Failed"
-                            } else {
-                                "Waiting"
-                            };
-                            SlskDownloadItem {
-                                title: dl.title.into(),
-                                detail: format!("{label} · {:.0}%", dl.percent).into(),
-                                percent: dl.percent,
-                            }
-                        })
-                        .collect();
-                    self.slsk_dl_model.set_vec(rows);
+            }
+            Event::SlskJob(result) => {
+                self.slsk_poll_gen += 1;
+                if let Err(err) = result {
+                    ui.set_toast(err.to_string().into());
                 }
+                self.poll_slsk_downloads();
             }
             Event::Deleted(album_key, result) => match result {
                 Ok(()) => {
@@ -1943,6 +2136,8 @@ impl App {
                 }
             }
             Event::Next(..) => {}
+            Event::PlayNext(Ok(tracks)) => self.play_next(ui, tracks),
+            Event::PlayNext(Err(error)) => ui.set_toast(format!("Couldn't load the songs: {error}").into()),
             Event::Enqueue(result) => match result {
                 Ok(tracks) => self.enqueue(ui, tracks),
                 Err(error) => ui.set_toast(format!("Couldn't add: {error}").into()),
@@ -2286,6 +2481,7 @@ fn main() -> Result<()> {
         albums: Vec::new(),
         rows: Vec::new(),
         query: String::new(),
+        song_hits: Vec::new(),
         tracks: HashMap::new(),
         open_album: String::new(),
         art: HashMap::new(),
@@ -2349,9 +2545,14 @@ fn main() -> Result<()> {
         lyrics_dirty: None,
         slsk_gen: 0,
         slsk_items: Vec::new(),
-        slsk_poll_at: Instant::now() - Duration::from_secs(10),
-        slsk_had_downloads: false,
-        slsk_last_screen: 0,
+        slsk_poll_at: Instant::now() - Duration::from_secs(25),
+        slsk_poll_gen: 0,
+        slsk_asked: HashMap::new(),
+        slsk_active: 0,
+        slsk_ended: None,
+        slsk_dl_ids: Vec::new(),
+        slsk_covers: HashMap::new(),
+        slsk_covers_pending: HashSet::new(),
         slsk_model,
         slsk_dl_model,
         pending_delete: None,
@@ -2378,7 +2579,8 @@ fn main() -> Result<()> {
         // Show the last known library straight away while Plex refreshes it.
         if let Some(albums) = read_json::<Vec<Entry>>(cache_path("albums.json")) {
             app.albums = albums;
-            sort_albums(&mut app.albums);
+            let sort = app.settings.sort;
+            sort_albums(&mut app.albums, sort);
             app.publish_albums(&ui);
             let screenful = app.settings.columns.clamp(2, 4) as usize * 6;
             app.load_saved_art(&ui, screenful);
@@ -2606,6 +2808,42 @@ fn main() -> Result<()> {
             app.enqueue(&ui, vec![track]);
         }
     });
+    on!(on_play_next, |app, ui, key, index| {
+        // An album (index -1), or one song of it.
+        let pick = move |tracks: Vec<Entry>| match usize::try_from(index) {
+            Ok(index) => tracks.into_iter().skip(index).take(1).collect(),
+            Err(_) => tracks,
+        };
+        if let Some(tracks) = app.tracks.get(key.as_str()).cloned() {
+            app.play_next(&ui, pick(tracks));
+            return;
+        }
+        let Some(album) = app.albums.iter().find(|album| album.rating_key == key.as_str()).cloned() else { return };
+        let (tx, plex) = (app.tx.clone(), app.plex.clone());
+        thread::spawn(move || {
+            let result = plex.context("Plex is disconnected").and_then(|plex| plex.tracks(&album));
+            let _ = tx.send(Event::PlayNext(result.map(pick)));
+        });
+    });
+    on!(on_play_song_hit, |app, ui, index| {
+        let Some((album, track)) = app.song_hits.get(index.max(0) as usize).cloned() else { return };
+        let tracks = app.tracks.get(&album).cloned().unwrap_or_default();
+        app.shuffled = false;
+        app.play_from(&ui, tracks, track);
+    });
+    on!(on_clear_queue, |app, ui| {
+        let keep = app.current + 1;
+        app.queue.truncate(keep);
+        app.queue_changed(&ui);
+    });
+    on!(on_shuffle_queue, |app, ui| {
+        let from = app.current + 1;
+        if let Some(rest) = app.queue.get_mut(from..) {
+            fastrand::shuffle(rest);
+        }
+        app.shuffled = true;
+        app.queue_changed(&ui);
+    });
     on!(on_jam_toggle, |app, ui| {
         let Some(jam) = app.jam.clone() else {
             ui.set_toast("Sign in to Plex first".into());
@@ -2700,18 +2938,29 @@ fn main() -> Result<()> {
         });
     });
     on!(on_slsk_download, |app, ui, index| {
-        let Some(item) = app.slsk_items.get(index as usize).cloned() else { return };
+        let index = index as usize;
+        let Some(item) = app.slsk_items.get(index).cloned() else { return };
         let Some(plex) = app.plex.clone() else {
-            ui.set_slsk_status("Sign in to Plex first.".into());
+            ui.set_toast("Sign in to Plex first".into());
             return;
         };
+        if let Some(mut row) = app.slsk_model.row_data(index) {
+            row.state = "busy".into();
+            app.slsk_model.set_row_data(index, row);
+        }
         let candidates = app.hub_candidates();
         let token = plex.account_token();
-        let tx = app.tx.clone();
-        let idx = index as usize;
+        let (tx, generation) = (app.tx.clone(), app.slsk_gen);
         thread::spawn(move || {
-            let result = hub::download(&candidates, &token, &item.username, &item.files);
-            let _ = tx.send(Event::SlskDownloadDone(idx, result));
+            let result = hub::download(&candidates, &token, &item);
+            let _ = tx.send(Event::SlskDownloadDone(generation, index, result));
+        });
+    });
+    on!(on_slsk_job, |app, _ui, id, action| {
+        let Some(plex) = app.plex.clone() else { return };
+        let (candidates, token, tx) = (app.hub_candidates(), plex.account_token(), app.tx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(Event::SlskJob(hub::job_action(&candidates, &token, &id, &action)));
         });
     });
     on!(on_slsk_refresh_downloads, |app, _ui| {
@@ -2793,6 +3042,14 @@ fn main() -> Result<()> {
         app.pending_art.clear();
         app.publish_albums(&ui);
         app.publish_rows(&ui);
+    });
+    on!(on_set_sort, |app, ui, sort| {
+        app.settings.sort = sort.clamp(0, 3) as u32;
+        app.save_settings();
+        let sort = app.settings.sort;
+        sort_albums(&mut app.albums, sort);
+        ui.set_sort(sort as i32);
+        app.publish_albums(&ui);
     });
     on!(on_set_eq, |app, ui, preset| {
         app.settings.eq_preset = (preset.max(0) as usize).min(eq::PRESETS.len() - 1);
@@ -2897,19 +3154,16 @@ fn main() -> Result<()> {
             }
             app.tick(&ui);
             app.jam_tick(&ui);
-            let screen = ui.get_screen();
-            if screen != app.slsk_last_screen {
-                let prev = app.slsk_last_screen;
-                app.slsk_last_screen = screen;
-                if prev == 5 && app.slsk_had_downloads {
-                    app.slsk_had_downloads = false;
-                    if let Some(plex) = app.plex.clone() {
-                        let wanted = app.settings.libraries.clone();
-                        thread::spawn(move || plex.refresh_sections(&wanted));
-                    }
-                }
-            }
-            if screen == 5 && app.slsk_poll_at.elapsed() >= Duration::from_secs(3) {
+            // Downloads: closely while you look at them, now and then while one is going,
+            // and once after connecting to pick up what's still running.
+            let every = match (ui.get_screen() == 5, app.slsk_active > 0) {
+                (true, true) => 2,
+                (true, false) => 4,
+                (false, true) => 8,
+                (false, false) if app.slsk_ended.is_none() => 30,
+                _ => u64::MAX,
+            };
+            if app.was_active && app.slsk_poll_at.elapsed() >= Duration::from_secs(every) {
                 app.poll_slsk_downloads();
             }
         });

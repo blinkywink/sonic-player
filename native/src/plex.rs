@@ -65,6 +65,9 @@ pub struct Entry {
     pub duration: u64,
     #[serde(default)]
     pub year: u32,
+    /// When it was added to the library (Unix seconds).
+    #[serde(default)]
+    pub added_at: u64,
     #[serde(default)]
     pub index: u32,
     #[serde(default, rename = "parentIndex")]

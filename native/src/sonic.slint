@@ -11,8 +11,8 @@ export struct QueueLine { index: int, height: int, gap: int, grouped: bool, trac
 export struct LyricLine { text: string, time: float, y: float, height: float, }
 export struct PlexLibrary { title: string, selected: bool, }
 export struct MenuEntry { label: string, icon: image, danger: bool, }
-export struct SlskItem { index: int, kind: string, title: string, subtitle: string, quality: string, meta: string, cover: image, queued: bool, }
-export struct SlskDownloadItem { title: string, folder: string, state: string, percent: float, detail: string, }
+export struct SlskItem { index: int, kind: string, title: string, subtitle: string, quality: string, meta: string, cover: image, state: string, }
+export struct SlskDownloadItem { id: string, title: string, detail: string, status: string, percent: float, cover: image, }
 export struct CoverChoice { index: int, title: string, artist: string, year: string, size: string, art: image, }
 
 export global Palette {
@@ -831,6 +831,9 @@ export component Sonic inherits Window {
     callback slsk-search(string, int);
     callback slsk-download(int);
     callback slsk-refresh-downloads;
+    callback slsk-job(string, string);
+    in property <int> slsk-active;
+    in property <bool> slsk-finished;
     // Delete confirmation for an album or track.
     in-out property <bool> delete-open;
     in property <string> delete-title;
@@ -1162,7 +1165,7 @@ export component Sonic inherits Window {
                         }
                         if root.local-count > 0: ComboBox { field-color: Palette.surface; width: 104px; model: ["All music", "Local files"]; current-index <=> root.source-index; selected => { root.filter-local(self.current-index == 1); } }
                         Rectangle { width: 108px; Action { width: 108px; height: 34px; font-size: 13px; label: root.connecting ? "Refreshing…" : "Refresh library"; clicked => { if !root.connecting { root.refresh-library(); } } } }
-                        Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "Add music"; icon: @image-url("icons/plus.svg"); clicked => { root.page = 5; root.slsk-refresh-downloads(); } } }
+                        Rectangle { width: 34px; IconButton { width: 34px; height: 34px; outlined: true; label: "Add music"; icon: @image-url("icons/plus.svg"); clicked => { root.page = 5; root.slsk-refresh-downloads(); } } if root.slsk-active > 0: Rectangle { x: parent.width - 8px; y: -2px; width: 10px; height: 10px; border-radius: 5px; background: Palette.accent-ink; border-width: 2px; border-color: Palette.background; } }
                     }
                     sort-controls := HorizontalLayout {
                         x: library-controls.stacked ? 0px : parent.width - self.width;
@@ -1171,7 +1174,7 @@ export component Sonic inherits Window {
                         Label { width: 46px; text: "Sort by"; font-size: 12px; }
                         Rectangle { width: 116px; ComboBox { field-color: Palette.surface;
                             width: 116px; height: 34px; current-index <=> root.sort-index;
-                            model: ["Title (A–Z)", "Title (Z–A)", "Artist (A–Z)", "Artist (Z–A)", "Year (newest)", "Year (oldest)"];
+                            model: ["Title (A–Z)", "Title (Z–A)", "Artist (A–Z)", "Artist (Z–A)", "Year (newest)", "Year (oldest)", "Recently added"];
                             selected => { grid.content-y = 0px; root.sort-albums(self.current-index); }
                         } }
                         Label { width: 58px; text: "Group by"; font-size: 12px; }
@@ -2160,11 +2163,20 @@ export component Sonic inherits Window {
                                         }
                                         VerticalLayout {
                                             alignment: center; width: 92px;
-                                            Action {
-                                                width: 92px; height: 34px; font-size: 13px;
-                                                active: !item.queued; muted-label: item.queued;
-                                                label: item.queued ? "Added" : "Get";
-                                                clicked => { if !item.queued { root.slsk-download(item.index); } }
+                                            Rectangle {
+                                                width: 92px; height: 34px;
+                                                if item.state == "": Action {
+                                                    width: 92px; height: 34px; font-size: 13px;
+                                                    active: true; label: "Get";
+                                                    clicked => { root.slsk-download(item.index); }
+                                                }
+                                                if item.state == "busy": Spinner { }
+                                                if item.state == "added": Label { text: "Added"; font-size: 13px; color: Palette.muted; horizontal-alignment: center; }
+                                                if item.state == "owned": HorizontalLayout {
+                                                    alignment: center; spacing: 5px;
+                                                    Image { width: 14px; source: @image-url("icons/check.svg"); colorize: Palette.accent-ink; }
+                                                    Label { text: "In library"; font-size: 13px; color: Palette.muted; }
+                                                }
                                             }
                                         }
                                     }
@@ -2174,24 +2186,50 @@ export component Sonic inherits Window {
                     }
                     if root.slsk-downloads.length > 0: VerticalLayout {
                         horizontal-stretch: 2; min-width: 220px; max-width: 320px; spacing: 10px;
-                        Label { text: "Downloads"; font-size: 15px; font-weight: 600; height: 20px; }
+                        HorizontalLayout {
+                            height: 24px;
+                            Label { text: "Downloads"; font-size: 15px; font-weight: 600; horizontal-stretch: 1; }
+                            if root.slsk-finished: Action { width: 58px; height: 24px; border-radius: 8px; font-size: 12px; label: "Clear"; clicked => { root.slsk-job("", "clear"); } }
+                        }
                         ListView {
                             vertical-stretch: 1;
                             for dl in root.slsk-downloads: Rectangle {
-                                height: 72px;
+                                height: 76px;
+                                property <bool> can-cancel: dl.id != "" && (dl.status == "starting" || dl.status == "waiting" || dl.status == "downloading");
+                                property <bool> can-retry: dl.id != "" && (dl.status == "failed" || dl.status == "partial");
                                 Rectangle {
-                                    y: 0px; height: 64px; border-radius: 16px; background: Palette.glass;
-                                    VerticalLayout {
-                                        padding: 12px; spacing: 3px;
-                                        Label { text: dl.title; font-size: 13px; font-weight: 600; height: 16px; }
-                                        Label { text: dl.detail; font-size: 11px; color: Palette.muted; height: 14px; }
+                                    y: 0px; height: 68px; border-radius: 16px; background: Palette.glass;
+                                    HorizontalLayout {
+                                        padding: 10px; spacing: 10px;
                                         Rectangle {
-                                            height: 4px; border-radius: 2px; background: Palette.hairline;
-                                            Rectangle {
-                                                x: 0; height: 4px; border-radius: 2px; background: Palette.accent-ink;
-                                                width: parent.width * clamp(dl.percent / 100.0, 0.0, 1.0);
-                                                animate width { duration: 400ms; easing: ease-out; }
+                                            width: 48px; height: 48px; border-radius: 8px; clip: true; background: Palette.background;
+                                            Artwork { width: parent.width; height: parent.height; source: dl.cover; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; alignment: center; spacing: 3px;
+                                            Label { text: dl.title; font-size: 13px; font-weight: 600; height: 17px; }
+                                            Label { text: dl.detail; font-size: 11px; color: dl.status == "failed" ? #f2777a : Palette.muted; height: 15px; }
+                                            if dl.status != "done" && dl.status != "partial" && dl.status != "failed": Rectangle {
+                                                height: 4px; border-radius: 2px; background: Palette.hairline;
+                                                Rectangle {
+                                                    x: 0; height: 4px; border-radius: 2px; background: Palette.accent-ink;
+                                                    width: parent.width * clamp(dl.percent / 100.0, 0.0, 1.0);
+                                                    animate width { duration: 600ms; easing: ease-out; }
+                                                }
                                             }
+                                        }
+                                        if can-cancel || can-retry: VerticalLayout {
+                                            alignment: center;
+                                            IconButton {
+                                                width: 30px; height: 30px; compact: true;
+                                                label: can-retry ? "Try again" : "Cancel download";
+                                                icon: can-retry ? @image-url("icons/retry.svg") : @image-url("icons/close.svg");
+                                                clicked => { root.slsk-job(dl.id, can-retry ? "retry" : "cancel"); }
+                                            }
+                                        }
+                                        if dl.status == "done": VerticalLayout {
+                                            alignment: center;
+                                            Image { width: 18px; height: 18px; source: @image-url("icons/check.svg"); colorize: Palette.accent-ink; }
                                         }
                                     }
                                 }

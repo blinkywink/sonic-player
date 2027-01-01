@@ -85,8 +85,12 @@ enum Event {
     /// Soulseek search results, cover thumbnails, queue result, and download progress.
     SlskSearch(u64, Result<Vec<hub::SlskResult>>),
     SlskCover(u64, usize, Option<Art>),
-    SlskDownloadDone(usize, Result<()>),
-    SlskDownloads(Result<Vec<hub::SlskDownload>>),
+    /// A download was asked for (search generation, result index, its id).
+    SlskDownloadDone(u64, usize, Result<String>),
+    SlskDownloads(u64, Result<Vec<hub::SlskDownload>>),
+    SlskDownloadCover(String, Option<Art>),
+    /// A download was cancelled, retried or cleared.
+    SlskJob(Result<()>),
     /// Result of deleting an album or track from Plex.
     Deleted(String, Option<String>, Result<()>),
     /// High-res cover search results, previews, and upload result.
@@ -256,9 +260,17 @@ struct State {
     /// Soulseek / Add music screen state.
     slsk_gen: u64,
     slsk_items: Vec<hub::SlskResult>,
-    slsk_queued: HashSet<usize>,
     slsk_poll_at: Instant,
-    slsk_had_downloads: bool,
+    /// Lists asked for before the last change are out of date and skipped.
+    slsk_poll_gen: u64,
+    /// Search results you pressed Get on, and their downloads.
+    slsk_asked: HashMap<usize, String>,
+    slsk_active: usize,
+    /// Downloads already known to have ended (None before the first list).
+    slsk_ended: Option<HashSet<String>>,
+    slsk_dl_ids: Vec<String>,
+    slsk_covers: HashMap<String, Image>,
+    slsk_covers_pending: HashSet<String>,
     slsk_model: Rc<VecModel<SlskItem>>,
     slsk_dl_model: Rc<VecModel<SlskDownloadItem>>,
     /// Delete confirmation target: (album_key, optional track_key, title).
@@ -323,18 +335,18 @@ impl State {
             let lower = value.trim().to_lowercase();
             lower.strip_prefix("the ").map(str::to_owned).unwrap_or(lower)
         };
-        let keys: HashMap<usize, (String, String, u32)> = self
+        let keys: HashMap<usize, (String, String, u32, u64)> = self
             .visible
             .iter()
             .map(|&index| {
                 let album = &self.albums[index];
-                (index, (text(&album.parent_title), text(&album.title), album.year))
+                (index, (text(&album.parent_title), text(&album.title), album.year, album.added_at))
             })
             .collect();
         let sort = self.album_sort;
         self.visible.sort_by(|a, b| {
-            let (artist_a, title_a, year_a) = &keys[a];
-            let (artist_b, title_b, year_b) = &keys[b];
+            let (artist_a, title_a, year_a, added_a) = &keys[a];
+            let (artist_b, title_b, year_b, added_b) = &keys[b];
             match sort {
                 // Artist A–Z / Z–A, each artist's newest album first.
                 2 | 3 => {
@@ -346,6 +358,8 @@ impl State {
                     let year = if sort == 4 { year_b.cmp(year_a) } else { year_a.cmp(year_b) };
                     year.then(artist_a.cmp(artist_b)).then(title_a.cmp(title_b))
                 }
+                // Recently added first.
+                6 => added_b.cmp(added_a).then(artist_a.cmp(artist_b)).then(title_a.cmp(title_b)),
                 // Title A–Z / Z–A, then artist.
                 _ => {
                     let title = if sort == 1 { title_b.cmp(title_a) } else { title_a.cmp(title_b) };
@@ -2023,8 +2037,9 @@ impl State {
                 match result {
                     Ok(items) => {
                         let count = items.len();
+                        let owned = self.owned();
                         self.slsk_items = items;
-                        self.slsk_queued.clear();
+                        self.slsk_asked.clear();
                         let rows: Vec<SlskItem> = self
                             .slsk_items
                             .iter()
@@ -2060,7 +2075,7 @@ impl State {
                                     quality: item.quality.as_str().into(),
                                     meta: meta.into(),
                                     cover: Image::default(),
-                                    queued: false,
+                                    state: if owned.has(item) { "owned".into() } else { "".into() },
                                 }
                             })
                             .collect();
@@ -2096,43 +2111,43 @@ impl State {
                     self.slsk_model.set_row_data(index, row);
                 }
             }
-            Event::SlskDownloadDone(index, result) => match result {
-                Ok(()) => {
-                    self.slsk_queued.insert(index);
-                    self.slsk_had_downloads = true;
-                    if let Some(mut row) = self.slsk_model.row_data(index) {
-                        row.queued = true;
-                        self.slsk_model.set_row_data(index, row);
+            Event::SlskDownloadDone(generation, index, result) => {
+                self.slsk_poll_gen += 1;
+                let row = if generation == self.slsk_gen { self.slsk_model.row_data(index) } else { None };
+                if let Some(mut row) = row {
+                    row.state = if result.is_ok() { "added".into() } else { "".into() };
+                    self.slsk_model.set_row_data(index, row);
+                }
+                match result {
+                    Ok(id) => {
+                        if generation == self.slsk_gen {
+                            self.slsk_asked.insert(index, id);
+                        }
+                        self.slsk_ended.get_or_insert_default();
+                        self.poll_slsk_downloads(tx);
                     }
-                    ui.set_notice("Downloading. It shows up in Plex when it's ready.".into());
+                    Err(err) => ui.set_notice(format!("Couldn't start the download: {err}").into()),
+                }
+            }
+            Event::SlskDownloads(generation, result) => {
+                if generation == self.slsk_poll_gen
+                    && let Ok(list) = result
+                {
+                    self.show_downloads(ui, tx, list);
+                }
+            }
+            Event::SlskDownloadCover(url, art) => {
+                if let Some(art) = art {
+                    self.slsk_covers.insert(url, Image::from_rgba8(art));
                     self.poll_slsk_downloads(tx);
                 }
-                Err(err) => {
-                    ui.set_slsk_status(format!("Download failed: {err}").into());
+            }
+            Event::SlskJob(result) => {
+                self.slsk_poll_gen += 1;
+                if let Err(err) = result {
+                    ui.set_notice(err.to_string().into());
                 }
-            },
-            Event::SlskDownloads(result) => {
-                if let Ok(list) = result {
-                    let rows: Vec<SlskDownloadItem> = list
-                        .into_iter()
-                        .map(|dl| {
-                            let speed = if dl.speed > 0 {
-                                format!(" · {}/s", hub::format_size(dl.speed))
-                            } else {
-                                String::new()
-                            };
-                            let detail = format!("{} · {:.0}%{speed}", friendly_dl_state(&dl.state), dl.percent);
-                            SlskDownloadItem {
-                                title: dl.title.into(),
-                                folder: dl.folder.into(),
-                                state: dl.state.into(),
-                                percent: dl.percent,
-                                detail: detail.into(),
-                            }
-                        })
-                        .collect();
-                    self.slsk_dl_model.set_vec(rows);
-                }
+                self.poll_slsk_downloads(tx);
             }
             Event::Deleted(album_key, track_key, result) => match result {
                 Ok(()) => {
@@ -2558,10 +2573,101 @@ impl State {
             return;
         }
         let token = plex.account_token();
-        let tx = tx.clone();
+        let (tx, generation) = (tx.clone(), self.slsk_poll_gen);
         thread::spawn(move || {
-            let _ = tx.send(Event::SlskDownloads(hub::downloads(&candidates, &token)));
+            let _ = tx.send(Event::SlskDownloads(generation, hub::downloads(&candidates, &token)));
         });
+    }
+
+    fn show_downloads(&mut self, ui: &Sonic, tx: &Sender<Event>, list: Vec<hub::SlskDownload>) {
+        for url in list.iter().map(|dl| &dl.cover).filter(|url| !url.is_empty()) {
+            if !self.slsk_covers.contains_key(url) && self.slsk_covers_pending.insert(url.clone()) {
+                let (url, tx) = (url.clone(), tx.clone());
+                thread::spawn(move || {
+                    let art = hub::fetch_image_bytes(&url).and_then(|bytes| decode_cover_at_size(&bytes, 96));
+                    let _ = tx.send(Event::SlskDownloadCover(url, art));
+                });
+            }
+        }
+        let rows: Vec<SlskDownloadItem> = list
+            .iter()
+            .map(|dl| SlskDownloadItem {
+                id: dl.id.as_str().into(),
+                title: dl.title.as_str().into(),
+                detail: dl.line().into(),
+                status: dl.status.as_str().into(),
+                percent: dl.percent,
+                cover: self.slsk_covers.get(&dl.cover).cloned().unwrap_or_default(),
+            })
+            .collect();
+        // The same downloads: update them in place, so the bars glide and taps aren't lost.
+        let ids: Vec<String> = list.iter().map(|dl| dl.id.clone()).collect();
+        if ids == self.slsk_dl_ids {
+            for (index, row) in rows.into_iter().enumerate() {
+                if self.slsk_dl_model.row_data(index).as_ref() != Some(&row) {
+                    self.slsk_dl_model.set_row_data(index, row);
+                }
+            }
+        } else {
+            self.slsk_dl_model.set_vec(rows);
+            self.slsk_dl_ids = ids;
+        }
+        self.slsk_active = list.iter().filter(|dl| !dl.finished()).count();
+        ui.set_slsk_active(self.slsk_active as i32);
+        ui.set_slsk_finished(list.iter().any(hub::SlskDownload::finished));
+
+        // Keep the buttons in the search results in step.
+        for (&index, id) in &self.slsk_asked {
+            let state = match list.iter().find(|dl| dl.id == *id).map(|dl| dl.status.as_str()) {
+                Some("done" | "partial") => "owned",
+                None | Some("failed") => "",
+                Some(_) => "added",
+            };
+            if !id.is_empty()
+                && let Some(mut row) = self.slsk_model.row_data(index)
+                && row.state != state
+            {
+                row.state = state.into();
+                self.slsk_model.set_row_data(index, row);
+            }
+        }
+
+        // Something just ended: say so, and bring new music into the library.
+        let ended: HashSet<String> = list.iter().filter(|dl| dl.finished()).map(|dl| dl.id.clone()).collect();
+        if let Some(before) = self.slsk_ended.replace(ended) {
+            let new: Vec<_> = list.iter().filter(|dl| dl.finished() && !before.contains(&dl.id)).collect();
+            if let Some(dl) = new.first() {
+                ui.set_notice(match dl.status.as_str() {
+                    "failed" => format!("“{}” couldn't be downloaded", dl.title).into(),
+                    "partial" => format!("Most of “{}” is in your library", dl.title).into(),
+                    _ => format!("“{}” is in your library", dl.title).into(),
+                });
+            }
+            if new.iter().any(|dl| dl.status != "failed")
+                && let Some(plex) = self.plex.clone()
+            {
+                let (tx, wanted) = (tx.clone(), self.data.preferences.plex_libraries.clone());
+                thread::spawn(move || {
+                    plex.refresh_sections(&wanted);
+                    thread::sleep(Duration::from_secs(6));
+                    if let Ok(albums) = plex.albums(&wanted) {
+                        let _ = tx.send(Event::Library(Ok((plex, albums))));
+                    }
+                });
+            }
+        }
+    }
+
+    /// What's already in the library, to mark it in search results.
+    fn owned(&self) -> hub::Owned {
+        let mut owned = hub::Owned::default();
+        for album in &self.albums {
+            owned.add(false, &album.title, &album.parent_title);
+        }
+        for track in self.loaded_tracks.values().flatten() {
+            owned.add(true, &track.title, track.artist());
+        }
+        owned
     }
 
     /// Connects to the jam relay (watching who's listening) once Plex is up.
@@ -3209,25 +3315,6 @@ fn cached_or_plex_cover(plex: Option<&Plex>, key: &str, thumb: &str) -> Option<A
 
 fn cached_or_plex_cover_at_size(plex: Option<&Plex>, key: &str, thumb: &str, size: u32) -> Option<Art> {
     decode_cover_at_size(&cached_or_plex_cover_bytes(plex, key, thumb)?, size)
-}
-
-fn friendly_dl_state(state: &str) -> &'static str {
-    let lower = state.to_lowercase();
-    if lower.contains("succeeded") {
-        "Done"
-    } else if lower.contains("inprogress") {
-        "Downloading"
-    } else if lower.contains("queued") || lower.contains("requested") {
-        "Queued"
-    } else if lower.contains("initializing") {
-        "Starting"
-    } else if lower.contains("errored") || lower.contains("rejected") || lower.contains("aborted") {
-        "Failed"
-    } else if lower.contains("cancelled") {
-        "Cancelled"
-    } else {
-        "Waiting"
-    }
 }
 
 fn cover_bytes(plex: &Plex, thumb: &str, size: u32) -> Option<Vec<u8>> {
@@ -3960,9 +4047,14 @@ fn main() -> Result<()> {
     let state = Rc::new(RefCell::new(State {
         slsk_gen: 0,
         slsk_items: Vec::new(),
-        slsk_queued: HashSet::new(),
-        slsk_poll_at: Instant::now() - Duration::from_secs(10),
-        slsk_had_downloads: false,
+        slsk_poll_at: Instant::now(),
+        slsk_poll_gen: 0,
+        slsk_asked: HashMap::new(),
+        slsk_active: 0,
+        slsk_ended: None,
+        slsk_dl_ids: Vec::new(),
+        slsk_covers: HashMap::new(),
+        slsk_covers_pending: HashSet::new(),
         slsk_model,
         slsk_dl_model,
         pending_delete: None,
@@ -5152,18 +5244,33 @@ fn main() -> Result<()> {
         move |index| {
             let Some(ui) = weak.upgrade() else { return };
             let state = state.borrow();
-            let Some(item) = state.slsk_items.get(index as usize).cloned() else { return };
+            let index = index as usize;
+            let Some(item) = state.slsk_items.get(index).cloned() else { return };
             let Some(plex) = state.plex.clone() else {
-                ui.set_slsk_status("Sign in to Plex first.".into());
+                ui.set_notice("Sign in to Plex first.".into());
                 return;
             };
+            if let Some(mut row) = state.slsk_model.row_data(index) {
+                row.state = "busy".into();
+                state.slsk_model.set_row_data(index, row);
+            }
             let candidates = state.hub_candidates();
             let token = plex.account_token();
-            let tx = tx.clone();
-            let idx = index as usize;
+            let (tx, generation) = (tx.clone(), state.slsk_gen);
             thread::spawn(move || {
-                let result = hub::download(&candidates, &token, &item.username, &item.files);
-                let _ = tx.send(Event::SlskDownloadDone(idx, result));
+                let result = hub::download(&candidates, &token, &item);
+                let _ = tx.send(Event::SlskDownloadDone(generation, index, result));
+            });
+        }
+    });
+    ui.on_slsk_job({
+        let (state, tx) = (state.clone(), tx.clone());
+        move |id, action| {
+            let state = state.borrow();
+            let Some(plex) = state.plex.clone() else { return };
+            let (candidates, token, tx) = (state.hub_candidates(), plex.account_token(), tx.clone());
+            thread::spawn(move || {
+                let _ = tx.send(Event::SlskJob(hub::job_action(&candidates, &token, &id, &action)));
             });
         }
     });
@@ -5847,7 +5954,6 @@ fn main() -> Result<()> {
             ui.set_leveling_note(state.leveling_note.as_str().into());
         }
         if ui.get_page() != state.last_page {
-            let prev = state.last_page;
             state.last_page = ui.get_page();
             if state.last_page == 3 && ui.get_playlist_current() < 0 {
                 // Covers for playlist mosaics may already be cached.
@@ -5855,15 +5961,18 @@ fn main() -> Result<()> {
             }
             if state.last_page == 5 {
                 state.poll_slsk_downloads(&tx);
-            } else if prev == 5 && state.slsk_had_downloads {
-                state.slsk_had_downloads = false;
-                if let Some(plex) = state.plex.clone() {
-                    let wanted = state.data.preferences.plex_libraries.clone();
-                    thread::spawn(move || plex.refresh_sections(&wanted));
-                }
             }
         }
-        if state.last_page == 5 && state.slsk_poll_at.elapsed() >= Duration::from_secs(3) {
+        // Downloads: closely while you look at them, now and then while one is going,
+        // and once after connecting to pick up what's still running.
+        let every = match (state.last_page == 5, state.slsk_active > 0) {
+            (true, true) => 2,
+            (true, false) => 4,
+            (false, true) => 8,
+            (false, false) if state.slsk_ended.is_none() => 30,
+            _ => u64::MAX,
+        };
+        if state.slsk_poll_at.elapsed() >= Duration::from_secs(every) {
             state.poll_slsk_downloads(&tx);
         }
         let presence = (
