@@ -515,6 +515,59 @@ def _slskd_collect(query):
     return responses
 
 
+_SONG_NOISE = {"feat", "ft", "featuring", "with", "the", "and", "original", "mix", "album", "version",
+               "remaster", "remastered", "explicit", "clean", "flac", "mp3", "320", "kbps", "official", "audio"}
+
+
+def _song_words(title, artist_words):
+    """The words that name a song, without track numbers, the artist or format tags."""
+    title = re.sub(r"[\[(]\s*(feat|ft|featuring|with)\b[^)\]]*[\])]", " ", title, flags=re.I)
+    title = re.sub(r"^\s*(\d{1,4}|[a-d]\d{1,2}|\d{1,2}-\d{1,2})\s*[-._)\s]+", "", title, flags=re.I)
+    words = set(_norm(title).split())
+    # A song named after its artist ("Bad Company") keeps its words.
+    return (words - _SONG_NOISE - artist_words) or words
+
+
+def _pick_songs(songs, candidates, q_words, limit=25):
+    """One clean row per real song, each with the best file for it; other close files after."""
+    out, used = [], set()
+    for song in songs:
+        a_words = set(_norm(song["artist"]).split())
+        want = _song_words(song["title"], a_words)
+        key = (frozenset(want), _norm(song["artist"]))
+        if key in used:
+            continue
+        found = [c for c in candidates
+                 if a_words <= c["_path"] and _song_words(c["title"], a_words) == want]
+        if not found:
+            continue
+        used.add(key)
+        best = max(found, key=lambda c: c["_rank"])
+        out.append({**best, "title": song["title"], "artist": song["artist"],
+                    "album": song["album"], "cover": song["cover"],
+                    "_shared": len({c["username"] for c in found})})
+    # The version most people share is nearly always the one meant.
+    out.sort(key=lambda o: o.pop("_shared"), reverse=True)
+    names = [(frozenset(_song_words(o["title"], set(_norm(o["artist"]).split()))),
+              set(_norm(o["artist"]).split())) for o in out]
+    extras = {}
+    for c in candidates:
+        if not q_words <= c["_path"]:
+            continue
+        if any(a <= c["_path"] and _song_words(c["title"], a) == w for w, a in names):
+            continue
+        k = frozenset(_song_words(c["title"], set(_norm(c["artist"]).split())))
+        if k not in extras or c["_rank"] > extras[k]["_rank"]:
+            extras[k] = c
+    # Files whose own name holds more of the search come first.
+    rest = sorted(extras.values(), key=lambda c: (len(q_words & set(_norm(c["title"]).split())), c["_rank"]), reverse=True)
+    out += [dict(c) for c in rest[:max(0, (8 if out else limit))]]
+    for o in out:
+        o.pop("_rank", None)
+        o.pop("_path", None)
+    return out[:limit]
+
+
 def slsk_search(query, kind="all"):
     query = query.strip()
     if not query:
@@ -548,14 +601,30 @@ def slsk_search(query, kind="all"):
     art_thread = threading.Thread(target=fetch_art, daemon=True)
     art_thread.start()
 
+    songs = []
+    def fetch_songs():
+        for item in _itunes_search(query, entity="song", limit=40):
+            raw = item.get("artworkUrl100") or ""
+            title = str(item.get("trackName") or "").strip()
+            artist = str(item.get("artistName") or "").strip()
+            if raw and title and artist:
+                songs.append({"title": title, "artist": artist, "cover": _hi_res_art(raw),
+                              "album": str(item.get("collectionName") or "").strip()})
+    song_thread = threading.Thread(target=fetch_songs, daemon=True)
+    if kind == "track":
+        song_thread.start()
+
     bad_peers = _bad_peers()
 
     responses = _slskd_collect(query)
 
     art_thread.join(timeout=5)
+    if kind == "track":
+        song_thread.join(timeout=5)
 
     q_words = _norm_words(query)
     folder_candidates = []  # all unlocked full-album folders across all peers
+    song_candidates = []    # every single file, for the "Songs" tab
     tracks = {}             # track results (for "Songs" tab or fallback)
 
     for peer in responses:
@@ -642,6 +711,18 @@ def slsk_search(query, kind="all"):
                 match_text = _norm(f"{artist_clean} {album_clean} {title}")
                 hits = sum(1 for w in q_words if w in match_text)
                 if q_words and hits == 0:
+                    continue
+                if kind == "track":
+                    song_candidates.append({
+                        "_rank": (0 if is_bad else 1, 1 if q_score >= 68 else 0, 2 if (free_slot and queue_len == 0) else (1 if free_slot else 0),
+                                  q_score, min(upload_speed // 500_000, 40), -queue_len),
+                        "_path": set(_norm(fname).split()),
+                        "kind": "track", "title": title, "artist": artist_clean, "album": album_clean,
+                        "quality": q_label, "quality_score": q_score, "username": username,
+                        "track_count": 1, "size": int(f.get("size") or 0),
+                        "cover": _match_cover(art_pool, artist_clean, album_clean or title),
+                        "files": [{"filename": fname, "size": int(f.get("size") or 0)}],
+                    })
                     continue
                 slot_tier = 2 if (free_slot and queue_len == 0) else (1 if free_slot else 0)
                 q_tier = 3 if q_score >= 97 else (2 if q_score >= 88 else (1 if q_score >= 78 else 0))
@@ -787,7 +868,9 @@ def slsk_search(query, kind="all"):
                 break
 
     # Songs only when user chooses "Songs" tab, OR as fallback if zero full albums matched.
-    if kind == "track" or (kind == "all" and not results):
+    if kind == "track":
+        results.extend(_pick_songs(songs, song_candidates, q_words))
+    elif kind == "all" and not results:
         song_out = sorted(tracks.values(), key=lambda x: x["_rank"], reverse=True)[:25]
         for item in song_out:
             item.pop("_rank", None)
