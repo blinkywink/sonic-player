@@ -690,9 +690,12 @@ export component MobileApp inherits Window {
                 }
                 Rectangle {
                     x: song.slide; width: parent.width; height: parent.height;
-                    background: track-hit.pressed && !song.dragged ? Theme.surface : Theme.background;
+                    background: Theme.background;
                     animate x { duration: track-hit.pressed ? 0ms : 180ms; easing: ease-out; }
-                    Rectangle { x: 56px; y: parent.height - 1px; width: parent.width - 56px; height: 1px; background: Theme.hairline; }
+                    Rectangle {
+                        x: 8px; y: 2px; width: parent.width - 16px; height: parent.height - 4px; border-radius: 12px;
+                        background: track.current || (track-hit.pressed && !song.dragged) ? Theme.surface : transparent;
+                    }
                     HorizontalLayout {
                         padding-left: 20px; padding-right: 20px; spacing: 14px;
                         Label { width: 22px; text: track.number; font-size: 14px; color: track.current ? Theme.accent-text : Theme.muted; horizontal-alignment: right; }
