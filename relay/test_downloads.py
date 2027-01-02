@@ -327,6 +327,19 @@ class Care(unittest.TestCase):
         self.assertEqual(relay._merge_split_albums("t"), 1)
         self.assertEqual(puts, ["/library/metadata/2/merge?ids=1,4"])
 
+    def test_songs_still_arriving_are_joined_once(self):
+        asked = []
+        old, relay._merge_now = relay._merge_now, asked.append
+        self.addCleanup(setattr, relay, "_merge_now", old)
+        relay._join_soon(None, 0)
+        for _ in range(5):  # five songs at once need one look
+            relay._join_soon("t", 0.05)
+        time.sleep(0.3)
+        self.assertEqual(asked, ["t"])
+        relay._join_soon("t", 0.01)  # and the next song another
+        time.sleep(0.2)
+        self.assertEqual(asked, ["t", "t"])
+
     def test_names_in_files(self):
         for name, title in (("03 - Song.mp3", "Song"), ("Band - Album - 03 - Song.mp3", "Song"), ("0103 - Song.flac", "Song"),
                             ("Band_Album_03_Song.mp3", "Song"), ("1-03 Song.mp3", "Song"), ("1979.mp3", "1979"),

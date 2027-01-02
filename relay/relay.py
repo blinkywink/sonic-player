@@ -1518,6 +1518,10 @@ def _plex(token, path, method="GET", data=None, raw=False, timeout=20):
     raise failed or OSError("No Plex address")
 
 
+_merge_lock = threading.Lock()
+_joining = set()  # tokens with a check on the way
+
+
 def _plex_albums(token):
     for section in _plex(token, "/library/sections").get("Directory") or []:
         if section.get("type") == "artist":
@@ -1533,6 +1537,28 @@ def _album_folders(token, key):
 
 def _merge_split_albums(token):
     """Joins albums with the same name, artist and folder."""
+    with _merge_lock:
+        return _merge_now(token)
+
+
+def _join_soon(token, wait):
+    """Joins what Plex split while an album's songs are still coming in."""
+    if not token or token in _joining:
+        return
+    _joining.add(token)
+
+    def join():
+        time.sleep(wait)  # Plex needs a moment to list a new song
+        _joining.discard(token)
+        try:
+            _merge_split_albums(token)
+        except Exception as err:
+            print(f"Joining albums failed: {getattr(err, 'code', type(err).__name__)}", flush=True)
+
+    threading.Thread(target=join, daemon=True).start()
+
+
+def _merge_now(token):
     same = {}
     for album in _plex_albums(token):
         same.setdefault((album.get("parentRatingKey"), str(album.get("title")).casefold()), []).append(album)
@@ -1839,6 +1865,8 @@ def run_job(job):
             print(f"Download check failed: {err}", flush=True)
         states = [s["state"] for s in job["songs"]]
         if states != shown:
+            if states.count("done") > (shown or []).count("done") and os.environ.get("HUB_CARE") != "0":
+                _join_soon(job_tokens.get(job["id"]), TICK * 15)
             shown = states
             _save_jobs()
         # Some songs are here and the rest may take a while: put these in the library already.
