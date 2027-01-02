@@ -8,6 +8,7 @@
 #[allow(dead_code)] // Shared with the desktop app.
 #[path = "../../native/src/cache.rs"]
 mod cache;
+mod covers;
 mod credentials;
 #[allow(dead_code)] // Shared with the desktop app, which uses more of it.
 #[path = "../../native/src/eq.rs"]
@@ -69,13 +70,13 @@ use slint::{
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io::{BufReader, Read, Seek},
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -87,10 +88,10 @@ slint::include_modules!();
 /// Covers are shown at most ~170 pt wide (about 510 px on a 3x screen); 640 px keeps
 /// them crisp on every phone screen while keeping cache sizes reasonable.
 const COVER_SIZE: u32 = 640;
-/// Decoded covers kept in memory (about half a MB each); older ones are dropped
-/// and reloaded from disk. A screenful at 2 per row is a dozen, so this still
-/// covers a lot of scrolling back and forth.
-const COVER_CACHE: usize = 60;
+/// Small copies of every cover stay in memory, shown until the sharp one is there.
+const SMALL_COVER: u32 = 160;
+/// Covers downloaded to the phone ahead of time, at most (about 80 KB each).
+const SAVED_COVERS: usize = 1500;
 /// How long before a cover that couldn't be loaded is tried again.
 const ART_RETRY: Duration = Duration::from_secs(60);
 /// Lock screen artwork size (the system scales it down as needed).
@@ -110,6 +111,8 @@ enum Event {
     Local(Result<Vec<(Entry, Vec<Entry>)>>),
     Tracks(String, Result<Vec<Entry>>),
     Art(String, Option<Art>),
+    /// A small copy of a cover, from the run with this number.
+    SmallArt(u64, String, Art),
     Audio(u64, Result<(Decoder<BufReader<Box<dyn AudioInput>>>, Option<plex::Loudness>)>),
     /// A song's lyrics; an error means the lookup itself failed (offline).
     Lyrics(String, Result<Option<Vec<lyrics::Line>>>),
@@ -272,6 +275,16 @@ fn cover_px(columns: u32) -> u32 {
     }
 }
 
+/// Sharp covers kept in memory (up to about 100 MB); the ones seen longest ago
+/// are dropped and reload from the phone.
+fn cover_limit(columns: u32) -> usize {
+    match columns {
+        0..=2 => 60,
+        3 => 300,
+        _ => 500,
+    }
+}
+
 fn write_json<T: Serialize>(path: Option<PathBuf>, value: &T) {
     if let Ok(bytes) = serde_json::to_vec(value) {
         write_bytes(path, &bytes);
@@ -283,7 +296,8 @@ fn cover_file(key: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
-    cache_path(&format!("covers/{name}.jpg"))
+    // Not in Caches: iOS empties that when it likes.
+    data_path(&format!("covers/{name}.jpg"))
 }
 
 /// Your jam name, or a friendly default.
@@ -357,8 +371,9 @@ struct App {
     query: String,
     tracks: HashMap<String, Vec<Entry>>,
     open_album: String,
-    art: HashMap<String, Image>,
-    art_order: VecDeque<String>,
+    art: covers::Covers<Image>,
+    /// The latest run that saves covers; older ones stop.
+    cover_run: Arc<AtomicU64>,
     pending_art: HashSet<String>,
     /// Covers that couldn't be loaded, and when, so they aren't asked for again
     /// several times a second.
@@ -906,14 +921,27 @@ impl App {
         });
     }
 
-    /// Requests covers for grid rows `first .. first + count`.
+    /// Requests covers for grid rows `first .. first + count`, then for the screens
+    /// after and before them, so they're ready when you scroll there.
     fn request_art(&mut self, first_row: usize, rows: usize) {
-        let wanted: Vec<usize> = self.rows.iter().skip(first_row).take(rows).flatten().copied().collect();
+        let before = first_row.saturating_sub(rows);
+        let wanted: Vec<usize> = (first_row..first_row + 2 * rows)
+            .chain((before..first_row).rev())
+            .filter_map(|row| self.rows.get(row))
+            .flatten()
+            .copied()
+            .collect();
+        // The ones on screen are marked last: they're the last to be dropped.
+        for index in wanted.iter().rev() {
+            if let Some(album) = self.albums.get(*index) {
+                self.art.touch(&album.rating_key);
+            }
+        }
         for index in wanted {
             // This runs a few times a second: skip covers that are loaded, on
             // their way or don't exist before doing any real work.
             let Some(album) = self.albums.get(index) else { continue };
-            if self.art.contains_key(&album.rating_key)
+            if self.art.is_sharp(&album.rating_key)
                 || self.pending_art.contains(&album.rating_key)
                 || self.failed_art.get(&album.rating_key).is_some_and(|at| at.elapsed() < ART_RETRY)
                 || (album.thumb.is_empty() && album.local_path.is_none())
@@ -933,6 +961,51 @@ impl App {
         }
     }
 
+    /// Downloads every cover that isn't on the phone yet, and makes the small
+    /// copies, in the background.
+    fn save_covers(&mut self, changed: &HashSet<String>) {
+        let run = self.cover_run.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut wanted: Vec<(String, String)> = self
+            .albums
+            .iter()
+            .filter(|album| !album.thumb.is_empty())
+            .take(SAVED_COVERS)
+            .filter(|album| {
+                changed.contains(&album.rating_key)
+                    || !self.art.has_small(&album.rating_key)
+                    || !cover_file(&album.rating_key).is_some_and(|file| file.is_file())
+            })
+            .map(|album| (album.rating_key.clone(), album.thumb.clone()))
+            .collect();
+        wanted.reverse();
+        let wanted = Arc::new(Mutex::new(wanted));
+        for _ in 0..3 {
+            let (wanted, current, plex, tx) =
+                (wanted.clone(), self.cover_run.clone(), self.plex.clone(), self.tx.clone());
+            thread::spawn(move || {
+                loop {
+                    let next = wanted.lock().ok().and_then(|mut list| list.pop());
+                    let Some((key, thumb)) = next else { break };
+                    let file = cover_file(&key);
+                    let saved = file.as_ref().and_then(|file| std::fs::read(file).ok());
+                    let download = saved.is_none();
+                    let Some(bytes) = saved.or_else(|| plex_cover_bytes(plex.as_ref()?, &thumb, COVER_SIZE)) else {
+                        continue;
+                    };
+                    let Some(small) = decode(&bytes, SMALL_COVER) else { continue };
+                    // Signed out or refreshed meanwhile: this cover may be an old one.
+                    if current.load(Ordering::SeqCst) != run {
+                        break;
+                    }
+                    if download {
+                        write_bytes(file, &bytes);
+                    }
+                    let _ = tx.send(Event::SmallArt(run, key, small));
+                }
+            });
+        }
+    }
+
     /// Decodes the first screenful of saved covers before the library shows, so
     /// reopening the app doesn't flash empty tiles.
     fn load_saved_art(&mut self, ui: &MobileApp, count: usize) {
@@ -941,7 +1014,7 @@ impl App {
         for index in first {
             let Some(album) = self.albums.get(index) else { continue };
             let key = album.rating_key.clone();
-            if self.art.contains_key(&key) {
+            if self.art.is_sharp(&key) {
                 continue;
             }
             if let Some(art) = cover_file(&key)
@@ -955,7 +1028,7 @@ impl App {
 
     fn fetch_art(&mut self, album: &Entry) {
         let key = album.rating_key.clone();
-        if self.art.contains_key(&key) || self.pending_art.contains(&key) {
+        if self.art.is_sharp(&key) || self.pending_art.contains(&key) {
             return;
         }
         let plex = self.plex.clone();
@@ -1002,17 +1075,18 @@ impl App {
         }
     }
 
+    /// Shows the small copy of a cover whose sharp one was dropped.
+    fn show_best_art(&self, key: &str) {
+        self.set_album_art(key, self.art.get(key).cloned().unwrap_or_default());
+    }
+
     fn store_art(&mut self, ui: &MobileApp, key: String, art: Art) {
+        let small = Image::from_rgba8(shrink(&art, SMALL_COVER));
         let image = Image::from_rgba8(art);
-        // Drop the oldest cover from memory (it reloads from disk when needed).
-        if self.art_order.len() >= COVER_CACHE
-            && let Some(old) = self.art_order.pop_front()
-        {
-            self.art.remove(&old);
-            self.set_album_art(&old, Image::default());
+        let limit = cover_limit(self.settings.columns);
+        for old in self.art.store(&key, image.clone(), small, limit) {
+            self.show_best_art(&old);
         }
-        self.art_order.push_back(key.clone());
-        self.art.insert(key.clone(), image.clone());
         self.set_album_art(&key, image.clone());
         if self.open_album == key {
             ui.set_album_art(image);
@@ -1556,13 +1630,8 @@ impl App {
             .into_iter()
             .chain(self.queue.get(self.current).map(|track| track.parent_rating_key.clone()))
             .collect();
-        for key in std::mem::take(&mut self.art_order) {
-            if keep.contains(&key) {
-                self.art_order.push_back(key);
-            } else {
-                self.art.remove(&key);
-                self.set_album_art(&key, Image::default());
-            }
+        for key in self.art.keep_only(&keep) {
+            self.show_best_art(&key);
         }
         if self.playing {
             return;
@@ -1747,18 +1816,20 @@ impl App {
                     warm(&self.plex, &track);
                 }
                 // Covers that changed on Plex load again.
+                let mut changed = HashSet::new();
                 for album in &albums {
                     if let Some(file) = cover_file(&album.rating_key)
                         && hub::cover_outdated(&file, &album.thumb)
                     {
                         let _ = std::fs::remove_file(file);
-                        self.art.remove(&album.rating_key);
-                        self.art_order.retain(|key| key != &album.rating_key);
+                        self.art.forget_sharp(&album.rating_key);
+                        changed.insert(album.rating_key.clone());
                     }
                 }
                 self.albums = albums;
                 self.publish_libraries(ui);
                 self.publish_albums(ui);
+                self.save_covers(&changed);
             }
             Event::Library(Err(error)) => {
                 ui.set_connecting(false);
@@ -1808,6 +1879,17 @@ impl App {
                     self.store_art(ui, key, art);
                 } else {
                     self.failed_art.insert(key, Instant::now());
+                }
+            }
+            Event::SmallArt(run, key, art) => {
+                if run == self.cover_run.load(Ordering::SeqCst)
+                    && self.art.store_small(&key, Image::from_rgba8(art))
+                    && !self.art.is_sharp(&key)
+                {
+                    self.show_best_art(&key);
+                    if self.open_album == key {
+                        ui.set_album_art(self.art.get(&key).cloned().unwrap_or_default());
+                    }
                 }
             }
             Event::Audio(generation, result) if generation == self.generation => match result {
@@ -2018,7 +2100,6 @@ impl App {
                     self.albums.retain(|a| a.rating_key != album_key);
                     self.tracks.remove(&album_key);
                     self.art.remove(&album_key);
-                    self.art_order.retain(|k| k != &album_key);
                     if let Some(file) = cover_file(&album_key) {
                         let _ = std::fs::remove_file(file);
                     }
@@ -2344,6 +2425,19 @@ fn decode(data: &[u8], size: u32) -> Option<Art> {
     Some(SharedPixelBuffer::clone_from_slice(pixels.as_raw(), pixels.width(), pixels.height()))
 }
 
+/// A small copy of a decoded cover.
+fn shrink(art: &Art, size: u32) -> Art {
+    let Some(full) = image::RgbaImage::from_raw(art.width(), art.height(), art.as_bytes().to_vec())
+        .filter(|full| full.width().max(full.height()) > size)
+    else {
+        return art.clone();
+    };
+    let scale = f64::from(size) / f64::from(full.width().max(full.height()));
+    let side = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+    let small = image::imageops::thumbnail(&full, side(full.width()), side(full.height()));
+    SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height())
+}
+
 /// An album cover from Plex, resized by the server, still encoded.
 fn plex_cover_bytes(plex: &Plex, thumb: &str, size: u32) -> Option<Vec<u8>> {
     let size = size.to_string();
@@ -2433,6 +2527,14 @@ fn log_panics() {
 
 fn main() -> Result<()> {
     log_panics();
+    // Covers used to be in Caches, where iOS may delete them: move them once.
+    if let (Some(old), Some(new)) = (cache_path("covers"), data_path("covers"))
+        && old.is_dir()
+        && !new.exists()
+    {
+        let _ = new.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::rename(old, new);
+    }
     // Songs played or preloaded are kept here (up to 2 GB; iOS may clear it).
     if let Some(dir) = cache_path("audio") {
         cache::init(dir, 2 * 1024 * 1024 * 1024);
@@ -2461,8 +2563,8 @@ fn main() -> Result<()> {
         query: String::new(),
         tracks: HashMap::new(),
         open_album: String::new(),
-        art: HashMap::new(),
-        art_order: VecDeque::new(),
+        art: covers::Covers::new(),
+        cover_run: Arc::new(AtomicU64::new(0)),
         pending_art: HashSet::new(),
         failed_art: HashMap::new(),
         queue: Vec::new(),
@@ -2562,6 +2664,7 @@ fn main() -> Result<()> {
             app.publish_albums(&ui);
             let screenful = app.settings.columns.clamp(2, 4) as usize * 6;
             app.load_saved_art(&ui, screenful);
+            app.save_covers(&HashSet::new());
         }
         // Where you left off: the queue is back, paused, and play resumes at the spot.
         if let Some(session) = read_json::<Session>(data_path("session.json"))
@@ -2694,7 +2797,7 @@ fn main() -> Result<()> {
         app.restored = None;
         app.next = None;
         app.art.clear();
-        app.art_order.clear();
+        app.cover_run.fetch_add(1, Ordering::SeqCst);
         // Another account's songs have other numbers: don't bring this queue or
         // these covers back for it.
         for name in ["albums.json", "tracks.json", "loudness.json", "library-stamp"] {
@@ -2705,7 +2808,7 @@ fn main() -> Result<()> {
         if let Some(path) = data_path("session.json") {
             let _ = std::fs::remove_file(path);
         }
-        if let Some(covers) = cache_path("covers") {
+        if let Some(covers) = data_path("covers") {
             let _ = std::fs::remove_dir_all(covers);
         }
         app.publish_albums(&ui);
@@ -2991,8 +3094,7 @@ fn main() -> Result<()> {
         app.settings.columns = columns.clamp(2, 4) as u32;
         app.save_settings();
         // Covers are decoded at a size for the column count; reload them.
-        app.art.clear();
-        app.art_order.clear();
+        app.art.keep_only(&HashSet::new());
         app.pending_art.clear();
         app.publish_albums(&ui);
         app.publish_rows(&ui);
