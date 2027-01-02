@@ -1551,7 +1551,7 @@ def _album_folders(token, key):
 
 
 def _merge_split_albums(token):
-    """Joins albums with the same name, artist and folder."""
+    """Joins albums with the same name (or another edition's), artist and folder."""
     with _merge_lock:
         return _merge_now(token)
 
@@ -1576,7 +1576,8 @@ def _join_soon(token, wait):
 def _merge_now(token):
     same = {}
     for album in _plex_albums(token):
-        same.setdefault((album.get("parentRatingKey"), str(album.get("title")).casefold()), []).append(album)
+        title = str(album.get("title"))
+        same.setdefault((album.get("parentRatingKey"), _edition(title) or title.casefold()), []).append(album)
     merged = 0
     for group in same.values():
         by_folder = {}
@@ -1591,6 +1592,9 @@ def _merge_now(token):
                 others = ",".join(str(a["ratingKey"]) for a in parts[1:])
                 _plex(token, f"/library/metadata/{parts[0]['ratingKey']}/merge?ids={others}", "PUT", raw=True, timeout=60)
                 print(f"Merged {len(parts)} parts of an album", flush=True)
+                if len({str(a.get("title")).casefold() for a in parts}) > 1:
+                    # "X" grew into "X (Deluxe)": the files know the new name and order.
+                    _plex(token, f"/library/metadata/{parts[0]['ratingKey']}/refresh?force=1", "PUT", raw=True, timeout=60)
                 merged += 1
     return merged
 
@@ -1728,6 +1732,43 @@ def _download_cover(artist, title):
     return None
 
 
+def _number_songs(token):
+    """Puts an album that grew (into its deluxe, say) in the new order: Plex keeps the old track numbers."""
+    with jobs_lock:
+        todo = [j for j in jobs if j["state"] == "done" and j.get("album_id") and not j.get("numbered")]
+        wanted = [(j, _edition(j["title"]), {re.sub(r"\.\w+$", "", s["filename"].replace("\\", "/").rsplit("/", 1)[-1]).casefold():
+                                             (s.get("disc") or 1, s["track"]) for s in j["songs"] if s.get("track")})
+                  for j in todo]
+    if not wanted:
+        return
+    for section in _plex(token, "/library/sections").get("Directory") or []:
+        if section.get("type") != "artist":
+            continue
+        songs = _plex(token, f"/library/sections/{section['key']}/all?type=10", timeout=60).get("Metadata") or []
+        for job, album, tracks in wanted:
+            if len({disc for disc, _ in tracks.values()}) > 1:
+                continue  # several discs start over at 1: left to Plex
+            mine = []
+            for song in songs:
+                file = next((p.get("file") or "" for m in song.get("Media") or [] for p in m.get("Part") or []), "")
+                name = re.sub(r"\.\w+$", "", posixpath.basename(file)).casefold()
+                if name in tracks and _edition(song.get("parentTitle") or "") == album:
+                    mine.append((song, tracks[name][1]))
+            # Only one whole album, so a same-named other copy is never touched.
+            if len({song.get("parentRatingKey") for song, _ in mine}) != 1 or len(mine) != len(tracks):
+                continue
+            changed = 0
+            for song, track in mine:
+                if song.get("index") != track:
+                    _plex(token, f"/library/sections/{section['key']}/all?type=10&id={song['ratingKey']}&index.value={track}",
+                          "PUT", raw=True)
+                    changed += 1
+            job["numbered"] = True
+            if changed:
+                print(f"Put {changed} songs of an album in order", flush=True)
+    _save_jobs()
+
+
 def _apply_fixes(token):
     """Names and covers set by hand: [{"key", "was", "title", "cover"}, ...], each done once."""
     try:
@@ -1820,7 +1861,7 @@ def _improve_covers(token):
 def _care(token, wait=0):
     time.sleep(wait)
     with _care_lock:
-        for job in (_merge_split_albums, _apply_fixes, _improve_covers):
+        for job in (_merge_split_albums, _number_songs, _apply_fixes, _improve_covers):
             try:
                 job(token)
             except Exception as err:  # someone else's server, say

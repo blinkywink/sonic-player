@@ -334,7 +334,7 @@ class Editions(unittest.TestCase):
 class Care(unittest.TestCase):
     def test_split_albums_become_one(self):
         album = lambda key, title, count, artist="9": {"ratingKey": key, "title": title, "leafCount": count, "parentRatingKey": artist}
-        folders = {"1": "/m/a", "2": "/m/a", "3": "/m/other", "4": "/m/a", "5": "/m/b"}
+        folders = {"1": "/m/a", "2": "/m/a", "3": "/m/other", "4": "/m/a", "5": "/m/b", "6": "/m/f", "7": "/m/f"}
         puts = []
 
         def plex(token, path, method="GET", **_):
@@ -346,12 +346,33 @@ class Care(unittest.TestCase):
             if path == "/library/sections":
                 return {"Directory": [{"key": "4", "type": "artist"}]}
             return {"Metadata": [album("1", "Sex", 2), album("2", "Sex", 9), album("3", "Sex", 9), album("4", "SEX", 1),
-                                 album("5", "Other", 1)]}
+                                 album("5", "Other", 1), album("6", "Fun", 16), album("7", "Fun (Deluxe)", 7)]}
 
         old, relay._plex = relay._plex, plex
         self.addCleanup(setattr, relay, "_plex", old)
-        self.assertEqual(relay._merge_split_albums("t"), 1)
-        self.assertEqual(puts, ["/library/metadata/2/merge?ids=1,4"])
+        self.assertEqual(relay._merge_split_albums("t"), 2)
+        self.assertEqual(puts, ["/library/metadata/2/merge?ids=1,4", "/library/metadata/6/merge?ids=7",
+                                "/library/metadata/6/refresh?force=1"])
+
+    def test_a_grown_album_gets_the_new_order(self):
+        songs = [{"filename": f"x\\{name}.flac", "track": track} for name, track in (("01 - A", 1), ("02 - C", 3), ("02 - B", 2))]
+        job = {"id": "n", "state": "done", "album_id": "deezer:2", "title": "Fun (Deluxe)", "songs": songs}
+        listed = [{"ratingKey": str(i), "parentRatingKey": "6", "parentTitle": "Fun (Deluxe)", "index": index,
+                   "Media": [{"Part": [{"file": f"/m/f/{name}.mp3"}]}]}
+                  for i, (name, index) in enumerate((("01 - A", 1), ("02 - C", 2), ("02 - B", 2)))]
+        puts = []
+
+        def plex(token, path, method="GET", **_):
+            if method == "PUT":
+                return puts.append(path)
+            return {"Directory": [{"key": "4", "type": "artist"}]} if path == "/library/sections" else {"Metadata": listed}
+
+        old = relay._plex, relay.jobs, relay._save_jobs
+        relay._plex, relay.jobs, relay._save_jobs = plex, [job], lambda: None
+        self.addCleanup(lambda: (setattr(relay, "_plex", old[0]), setattr(relay, "jobs", old[1]), setattr(relay, "_save_jobs", old[2])))
+        relay._number_songs("t")
+        relay._number_songs("t")
+        self.assertEqual(puts, ["/library/sections/4/all?type=10&id=1&index.value=3"])
 
     def test_songs_still_arriving_are_joined_once(self):
         asked = []

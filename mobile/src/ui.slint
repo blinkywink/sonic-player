@@ -728,7 +728,7 @@ export component MobileApp inherits Window {
                 accessible-action-default => { root.play-track(index); }
             }
             Rectangle {
-                height: 60px;
+                height: 60px + root.list-end;
                 Label { y: 16px; width: parent.width; height: 18px; text: root.album-summary; font-size: 13px; color: Theme.muted; horizontal-alignment: center; }
             }
           }

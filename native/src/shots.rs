@@ -106,6 +106,10 @@ fn pictures() {
     ui.set_playing(true); ui.set_playing_art(cover(1)); ui.set_track_title("Carousel".into()); ui.set_track_artist("The Night Ferry".into());
     ui.set_duration(222.0); ui.set_position(81.0); ui.set_elapsed("1:21".into()); ui.set_total("3:42".into()); ui.set_viz_levels(list(vec![0.4, 0.9, 0.6, 0.3]));
     shot("03-library-album");
+    for x in [120.0, 200.0] {
+        window.dispatch_event(slint::platform::WindowEvent::PointerScrolled { position: slint::LogicalPosition::new(x, 560.0), delta_x: 0.0, delta_y: -9000.0 });
+    }
+    shot("03b-library-album-end");
     ui.set_search_text("slow".into());
     ui.set_song_hits(list((0..4).map(|i| SongHit { title: "Slow Dance".into(), description: "Mara Quill · Slow Weather".into(), time: "3:10".into(), art: cover(i + 1), ..Default::default() }).collect()));
     shot("04-library-search");

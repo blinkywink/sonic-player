@@ -98,6 +98,8 @@ fn pictures() {
     ui.set_screen(1); ui.set_tracks_loading(true); shot("03-album-loading"); ui.set_tracks_loading(false);
     ui.set_tracks(list((0..12).map(|i| TrackItem { number: (i + 1).to_string().into(), title: ["First Light", "Carousel", "Everything We Said Before the Lights Went Out", "Undertow"][i % 4].into(), time: "3:42".into(), current: i == 1 }).collect()));
     shot("04-album");
+    window.dispatch_event(slint::platform::WindowEvent::PointerScrolled { position: slint::LogicalPosition::new(195.0, 500.0), delta_x: 0.0, delta_y: -9000.0 });
+    shot("04b-album-end");
     ui.set_screen(2); shot("05-queue-empty");
     ui.set_queue(list((0..14).map(|i| { let (_, artist) = ALBUMS[i / 5]; QueueItem { title: ["First Light", "Carousel", "Undertow"][i % 3].into(), artist: artist.into(), art: cover(i as u32 / 5 + 1), current: i == 1 } }).collect()));
     shot("06-queue");
