@@ -393,6 +393,15 @@ class Care(unittest.TestCase):
                             ("Song - Live.mp3", "Song - Live")):
             self.assertEqual(relay._clean_title(name), title, name)
 
+    def test_extra_copies_of_a_song_are_left_out(self):
+        files = [{"filename": "A\\B\\" + name, "length": length} for name, length in (
+            ("05 - Song.flac", 245), ("05 - Song (1).flac", 245), ("06 - Two (2).flac", 100),
+            ("07 - Live.flac", 200), ("07 - Live (1).flac", 320), ("08 - X.flac", 9), ("08 - X - Copy.flac", 9))]
+        files.append({"filename": "A\\C\\07 - Live (1).flac", "length": 200})
+        kept = [f["filename"][4:] for f in relay._clean_files(files)]
+        self.assertEqual(kept, ["05 - Song.flac", "06 - Two (2).flac", "07 - Live.flac", "07 - Live (1).flac",
+                                "08 - X.flac", "07 - Live (1).flac"])
+
     def test_picture_sizes(self):
         png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (640).to_bytes(4, "big") + (480).to_bytes(4, "big")
         jpg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08" + (500).to_bytes(2, "big") + (700).to_bytes(2, "big") + b"\0" * 9

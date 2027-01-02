@@ -487,6 +487,26 @@ def _clean_title(text):
     return name or text
 
 
+_COPY = re.compile(r"(?:\s*\(\d\)|\s+-\s+copy(?:\s*\(\d+\))?)$", re.I)
+
+
+def _drop_copies(files):
+    """Leaves out "Song (1).flac" when the same folder has "Song.flac" too, just as long."""
+    def split(f):
+        folder, base = posixpath.split(str(f["filename"]).replace("\\", "/"))
+        return folder, posixpath.splitext(base)[0].strip().casefold()
+
+    lengths = {split(f): int(f.get("length") or 0) for f in files}
+    kept = []
+    for f in files:
+        folder, name = split(f)
+        original = lengths.get((folder, _COPY.sub("", name))) if _COPY.search(name) else None
+        length = int(f.get("length") or 0)
+        if original is None or (original and length and abs(original - length) > 2):
+            kept.append(f)
+    return kept
+
+
 def _album_folder_rank(avg_q, free_slot, queue_len, upload_speed, is_bad, track_count, expected_tracks):
     # 1. Avoid peers that recently rejected/failed audio downloads.
     not_bad = 0 if is_bad else 1
@@ -768,7 +788,7 @@ def _slsk_search(query):
                 bk = _norm(posixpath.splitext(base)[0])
                 if bk not in seen_base or _quality_info(f)[0] > _quality_info(seen_base[bk][0])[0]:
                     seen_base[bk] = (f, base)
-            items = list(seen_base.values())
+            items = [(f, _file_parts(f["filename"])[3]) for f in _drop_copies([f for f, _ in seen_base.values()])]
             album_clean = _strip_album_noise(folder_name) or folder_name
             artist_clean = _strip_album_noise(parent_name)
             if _norm(artist_clean) in _GENERIC_DIRS:
@@ -1197,7 +1217,7 @@ def _clean_files(files):
     for f in files[:100] if isinstance(files, list) else []:
         if isinstance(f, dict) and f.get("filename"):
             out.append({"filename": str(f["filename"]), "size": int(f.get("size") or 0), "length": int(f.get("length") or 0)})
-    return out
+    return _drop_copies(out)
 
 
 def slsk_download(account, token, body):
