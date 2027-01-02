@@ -240,11 +240,38 @@ fn parse_loudness(item: &serde_json::Value) -> Option<Loudness> {
         })
 }
 
+/// The volume to play a song at. One that hasn't been measured yet (a new download)
+/// gets the library's usual gain: unchanged, it'd be far louder than everything else.
+pub fn level(loudness: Option<Loudness>, album: bool) -> f32 {
+    loudness.map_or_else(|| 10f32.powf(usual_gain() / 20.0), |loudness| loudness.gain(album))
+}
+
+/// The middle gain (dB, never a boost) of all measured songs.
+fn usual_gain() -> f32 {
+    let gains = LOUDNESS
+        .lock()
+        .map(|cache| cache.values().filter_map(|l| l.track_gain.or(l.album_gain)).collect())
+        .unwrap_or_default();
+    middle_gain(gains)
+}
+
+fn middle_gain(mut gains: Vec<f32>) -> f32 {
+    gains.retain(|gain| gain.is_finite());
+    if gains.len() < 20 {
+        return -9.0; // too few to tell: about right for modern music
+    }
+    gains.sort_by(f32::total_cmp);
+    gains[gains.len() / 2].clamp(-15.0, 0.0)
+}
+
 /// The settings line for a song's leveling.
 pub fn leveling_note(loudness: Option<Loudness>, album: bool) -> String {
     match loudness {
         Some(loudness) => format!("Now playing: {}", loudness.describe(album)),
-        None => "Now playing: Plex hasn't analyzed this song's loudness yet, so it plays unchanged.".into(),
+        None => format!(
+            "Now playing: not measured yet, so it plays at your library's usual level (−{:.1} dB)",
+            -usual_gain()
+        ),
     }
 }
 
@@ -1096,6 +1123,18 @@ mod tests {
                 .collect(),
             server_id: String::new(),
         }
+    }
+
+    #[test]
+    fn unmeasured_songs_play_at_the_usual_level() {
+        assert_eq!(middle_gain(Vec::new()), -9.0);
+        let mut gains = vec![-10.5; 30];
+        gains.extend([f32::NAN, 3.0, -2.0]);
+        assert_eq!(middle_gain(gains), -10.5);
+        assert_eq!(middle_gain(vec![4.0; 30]), 0.0);
+        assert!(level(None, false) < 0.8);
+        let known = Loudness { track_gain: Some(-6.0), ..Default::default() };
+        assert_eq!(level(Some(known), false), known.gain(false));
     }
 
     #[test]

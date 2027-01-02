@@ -1597,7 +1597,7 @@ impl State {
             let audio = prefetch.audio.take().unwrap();
             let next = self.next_index(true).unwrap_or(self.current);
             let album = plex::album_neighbors(&self.queue, next);
-            let level = audio.loudness.map_or(1.0, |l| l.gain(album));
+            let level = plex::level(audio.loudness, album);
             self.leveling_note = plex::leveling_note(audio.loudness, album);
             let started = Arc::new(AtomicBool::new(false));
             self.handoff = Some(Handoff {
@@ -3022,7 +3022,7 @@ impl State {
             });
         }
         let album = plex::album_neighbors(&self.queue, self.current);
-        let level = audio.loudness.map_or(1.0, |l| l.gain(album));
+        let level = plex::level(audio.loudness, album);
         self.leveling_note = plex::leveling_note(audio.loudness, album);
         if let Some(player) = &mut self.player {
             player.download = audio.download;

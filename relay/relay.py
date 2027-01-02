@@ -961,15 +961,19 @@ LOOK_FOR = float(os.environ.get("HUB_LOOK_FOR", str(14 * 86400)))  # then it giv
 ACTIVE = ("active", "adding")
 
 
+_save_lock = threading.Lock()  # several downloads may want to save at the same moment
+
+
 def _save_jobs():
-    with jobs_lock:
-        data = json.dumps(jobs)
-    try:
-        with open(JOBS_FILE + ".new", "w", encoding="utf-8") as out:
-            out.write(data)
-        os.replace(JOBS_FILE + ".new", JOBS_FILE)
-    except OSError as err:
-        print(f"Couldn't save the download list: {err}", flush=True)
+    with _save_lock:
+        with jobs_lock:
+            data = json.dumps(jobs)
+        try:
+            with open(JOBS_FILE + ".new", "w", encoding="utf-8") as out:
+                out.write(data)
+            os.replace(JOBS_FILE + ".new", JOBS_FILE)
+        except OSError as err:
+            print(f"Couldn't save the download list: {err}", flush=True)
 
 
 def load_jobs():

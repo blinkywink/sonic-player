@@ -1844,7 +1844,7 @@ impl App {
                         }
                         // Album gain when the next or previous song is from the same album.
                         let album = plex::album_neighbors(&self.queue, self.current);
-                        let level = loudness.map_or(1.0, |l| l.gain(album));
+                        let level = plex::level(loudness, album);
                         ui.set_leveling_note(plex::leveling_note(loudness, album).into());
                         sink.append(eq::Equalizer::new(decoder, self.equalizer.clone()).with_level(level));
                         let resume_at = self.resume_at.take();
@@ -2103,7 +2103,7 @@ impl App {
                             && !sink.empty()
                         {
                             let album = plex::album_neighbors(&self.queue, self.current + 1);
-                            let level = loudness.map_or(1.0, |l| l.gain(album));
+                            let level = plex::level(loudness, album);
                             // Queued in the same stream: it starts the moment this song ends.
                             sink.append(eq::Equalizer::new(decoder, self.equalizer.clone()).with_level(level));
                             *queued = true;
