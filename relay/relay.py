@@ -1102,10 +1102,11 @@ def _find_album(artist, title, files):
             if same < (0.6 if alike else 0.9) * len(files) or same < (2 if alike else 4):
                 continue
             album["exact"] = exact
-            score = (exact, same, -len(album["songs"]))
+            # All the files count most: a deluxe's extra songs are only on the deluxe.
+            score = (same, exact, -len(album["songs"]))
             if best is None or score > best[0]:
                 best = (score, album)
-        if best and best[0][0]:
+        if best and best[0][0] == len(files) and best[0][1]:
             break
     return best and best[1]
 
@@ -1123,7 +1124,11 @@ def _plan(job):
             album["exact"] = True
             if len(_match_songs(files, album["songs"], job["artist"])) < 0.5 * min(len(files), len(album["songs"])):
                 album = None
-        album = album or _find_album(job["artist"], job["title"], files)
+        known = len(_match_songs(files, album["songs"], job["artist"])) if album else 0
+        if known < len(files):  # maybe these are from a bigger edition
+            other = _find_album(job["artist"], job["title"], files)
+            if other and len(_match_songs(files, other["songs"], job["artist"])) > known:
+                album = other
     except Exception as err:
         print(f"Couldn't look an album up: {err}", flush=True)
     with jobs_lock:
@@ -1141,7 +1146,8 @@ def _plan(job):
         ours, real = set(_norm(job["artist"]).split()), set(_norm(album["artist"]).split())
         if real and (real <= ours or not ours):
             job["artist"] = album["artist"]
-        if _edition(album["title"]) == _edition(job["title"]):
+        # "Artist - Album - 2023 - Title" is someone's folder name, which nobody else uses.
+        if _edition(album["title"]) == _edition(job["title"]) or " - " in job["title"]:
             job["title"] = album["title"]
         job.update(album_id=album["id"], art=album["cover"], cover=job["cover"] or album["cover"])
         for i, f in enumerate(files):
@@ -1309,6 +1315,11 @@ _look_lock = threading.Lock()  # one background search at a time, so typing a se
 
 def _look_again(job, moved):
     """Searches for people who have the songs a job can't get, and asks them."""
+    if job["kind"] != "track" and not job.get("replanned") and any(
+            s["filename"] and s["state"] == "failed" and not s.get("track") for s in job["songs"]):
+        # Songs that aren't on the album it was taken for: look that up once more.
+        job.update(planned=False, replanned=True)
+        _plan(job)
     artist, title = _search_text(job["artist"]), _search_text(_strip_album_noise(job["title"]))
     with jobs_lock:
         stuck = [dict(s) for s in job["songs"] if s["state"] not in ("done", "new")]

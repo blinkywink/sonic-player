@@ -305,6 +305,32 @@ class Downloads(unittest.TestCase):
         self.assertEqual(self.wait("done")["total"], 3)
 
 
+class Editions(unittest.TestCase):
+    def test_extra_songs_mean_the_deluxe(self):
+        names = ["Alpha", "Beta", "Gamma", "Delta", "Extra One", "Extra Two"]
+        song = lambda at, name: {"title": name, "track": at, "disc": 1, "length": 100 + 20 * at}
+        albums = {"deezer:1": {"id": "deezer:1", "title": "Farewell", "artist": "The Band", "cover": "",
+                               "songs": [song(i + 1, n) for i, n in enumerate(names[:4])]},
+                  "deezer:2": {"id": "deezer:2", "title": "Farewell (Deluxe)", "artist": "The Band", "cover": "",
+                               "songs": [song(i + 1, n) for i, n in enumerate(names)]}}
+        for name, new in (("_deezer_albums", lambda *a, **k: [
+                {"collectionName": a["title"], "collectionId": a["id"]} for a in albums.values()]),
+                          ("_album_songs", lambda album_id, country="us": dict(albums[album_id])), ("_save_jobs", lambda: None)):
+            self.addCleanup(setattr, relay, name, getattr(relay, name))
+            setattr(relay, name, new)
+        row = lambda i, n: {"filename": f"flac\\THE BAND - Album - 2023 - Farewell\\010{i + 1} - {n}.flac", "state": "failed",
+                            "length": 0, "name": ""}
+        whole = [row(i, n) for i, n in enumerate(names)]
+        self.assertEqual(relay._find_album("The Band", "Farewell", whole)["id"], "deezer:2")
+        self.assertEqual(relay._find_album("The Band", "Farewell", whole[:4])["id"], "deezer:1")
+        # Taken for the normal album before: it becomes the deluxe, under its real name.
+        job = {"id": "x", "account": "1", "kind": "album", "artist": "THE BAND", "title": "THE BAND - Album - 2023 - Farewell",
+               "cover": "", "state": "active", "album_id": "deezer:1", "songs": whole}
+        relay._plan(job)
+        self.assertEqual((job["album_id"], job["title"], len(job["songs"])), ("deezer:2", "Farewell (Deluxe)", 6))
+        self.assertEqual([s["track"] for s in job["songs"]], [1, 2, 3, 4, 5, 6])
+
+
 class Care(unittest.TestCase):
     def test_split_albums_become_one(self):
         album = lambda key, title, count, artist="9": {"ratingKey": key, "title": title, "leafCount": count, "parentRatingKey": artist}
